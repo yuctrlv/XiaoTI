@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色模式冷启动底色与 LSPosed 深色底衔接 -->
+    <style name="Theme.XiaoTi" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#111412</item>
+        <item name="android:colorBackground">#111412</item>
+    </style>
+
+    <style name="Theme.XiaoTi.Cropper" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>

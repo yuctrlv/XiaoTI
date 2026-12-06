@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Shizuku 只需要这个权限声明（用于 provider 的权限保护）；
+         真正的 shell 权限是运行时通过 Shizuku 授权，不是普通 runtime permission -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 卡住 / 需要登录时弹通知喊人（Android 13+ 要运行时申请）-->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 悬浮窗控制面板。要在系统层叠加一个窗口，必须单独申请，用不上也不影响 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Android 11+ 有「软件包可见性」限制：不声明就查不到别的 App。
+         我们要让用户从列表里挑游戏，所以要能看到所有有桌面图标的 App -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.XiaoTi">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.XiaoTi">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 全局 PC 风格框选截模板页面：由悬浮球一键唤起，支持正常打开任何软件直接框选按钮 -->
+        <activity
+            android:name=".ui.CaptureCropActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.XiaoTi.Cropper" />
+
+        <!-- ===== Shizuku 必需 provider（官方要求，缺了收不到 binder）=====
+             authorities 必须是 ${applicationId}.shizuku -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+    </application>
+
+</manifest>

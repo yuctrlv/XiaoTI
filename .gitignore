@@ -1,0 +1,29 @@
+*.iml
+.gradle/
+.gh/
+.keystore/
+.probe/
+.kotlin/
+build/
+local.properties
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+*.log
+*.apk
+
+# 调试时的临时截图
+shot*.png
+/_*.png
+/_*.xml
+/s1.png
+/s2.png
+
+# 本地探针、旧包数据备份、内部调试文档与 Gradle 离线缓存
+/.miuixprobe/
+/.miuixsrc/
+/backups/
+/.ghome/
+/docs/handoff/
+/docs/AUDIT-*

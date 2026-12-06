@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 冷启动窗口底色与 LSPosed 浅色底保持一致，无闪烁无多余重绘 -->
+    <style name="Theme.XiaoTi" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F6F8F7</item>
+        <item name="android:colorBackground">#F6F8F7</item>
+    </style>
+
+    <!-- 全屏透明裁剪页：由悬浮球一键唤起，直接盖在当前软件画面上进行 PC 风格框选截模板 -->
+    <style name="Theme.XiaoTi.Cropper" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>
