@@ -12,15 +12,12 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        // 安装到手机后的包名用「小替」的拼音；源码目录/namespace 还是老名字，
-        // 避免为了改个显示名把几十个文件的 package 全搬一遍。
         applicationId = "com.xiaoti.auto"
-        // minSdk 26：Shizuku 13.1.x 只在 minSdk=23 时才强制 core library desugaring，
-        // 提到 26 可以省掉 desugar_jdk_libs 依赖，构建更干净。
+        // minSdk 26：Shizuku 13.1.x 在 minSdk 26+ 下无需额外 core library desugaring 依赖
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "1.00"
+        versionName = "1.0.0"
         // OpenCV 的 AAR 带全 ABI 的 .so，不裁的话 APK 会到 200MB；
         // 手机实际只有 arm64/armv7，留这两个就够，模拟器用 x86 镜像时再加回来。
         ndk {
@@ -48,6 +45,7 @@ android {
         }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -62,7 +60,6 @@ android {
 
     buildFeatures {
         compose = true
-        // 包名和源码 namespace 不同，代码里要用 BuildConfig.APPLICATION_ID 拼 Shizuku 的 ComponentName
         buildConfig = true
         // Shizuku 的 UserService 走 binder 通信，需要 AIDL 生成 Stub
         aidl = true
