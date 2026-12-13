@@ -27,3 +27,5 @@ shot*.png
 /.ghome/
 /docs/handoff/
 /docs/AUDIT-*
+tools/logic-tests/*.class
+tools/logic-tests/out/

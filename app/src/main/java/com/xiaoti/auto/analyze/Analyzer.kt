@@ -141,8 +141,9 @@ object Analyzer {
                 val bitmapWidth = decoded.width
                 val bitmapHeight = decoded.height
 
+                val rawOcrLines = ocr?.lines ?: emptyList()
                 // 全部规则一起打分排序：这就是「遍历所有规则、按置信度判断到了哪一步」
-                val ranked = Matcher.rank(rules, matchLines, profile.threshold, matchedTemplates)
+                val ranked = Matcher.rank(rules, matchLines, profile.threshold, matchedTemplates, rawOcrLines)
                 val hits = ranked.filter { it.matched }
 
                 val prev = _state.value
@@ -235,11 +236,8 @@ suspend fun Analyzer.probeRule(jpeg: ByteArray, rule: ScreenRule, threshold: Flo
         try {
             val needOpenCv = rule.templateFiles.any { it.isNotBlank() } || rule.sceneTemplateFile.isNotBlank()
             val needOcr = rule.screenText.any { it.isNotBlank() } || rule.targetText.isNotBlank()
-            val matchLines = if (needOcr) {
-                OcrEngine.recognize(bitmap).lines.mapNotNull(::cleanForMatch)
-            } else {
-                emptyList()
-            }
+            val rawOcrLines = if (needOcr) OcrEngine.recognize(bitmap).lines else emptyList()
+            val matchLines = rawOcrLines.mapNotNull(::cleanForMatch)
             val template = if (needOpenCv) {
                 runCatching {
                     val rgba = Mat()
@@ -256,7 +254,7 @@ suspend fun Analyzer.probeRule(jpeg: ByteArray, rule: ScreenRule, threshold: Flo
             } else {
                 null
             }
-            Matcher.score(rule, matchLines, threshold, template)
+            Matcher.score(rule, matchLines, threshold, template, rawOcrLines)
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
         }

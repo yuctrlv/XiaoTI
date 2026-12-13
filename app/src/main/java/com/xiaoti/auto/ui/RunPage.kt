@@ -1,13 +1,7 @@
 package com.xiaoti.auto.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.net.Uri
-import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -18,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -34,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,14 +68,12 @@ import kotlin.math.hypot
 import com.xiaoti.auto.R
 import com.xiaoti.auto.analyze.Analyzer
 import com.xiaoti.auto.automation.AutomationRunner
-import com.xiaoti.auto.automation.TeachRecorder
+import com.xiaoti.auto.profit.ProfitRepository
 import com.xiaoti.auto.rules.AppProfile
-import com.xiaoti.auto.rules.AppStore
 import com.xiaoti.auto.settings.AppSettings
 import com.xiaoti.auto.shizuku.ShizukuGate
 import com.xiaoti.auto.virtual.VirtualDisplayConfig
 import com.xiaoti.auto.virtual.VirtualScreenClient
-import com.xiaoti.auto.vision.CaptureBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -100,42 +94,58 @@ fun RunPage(
     profile: AppProfile?,
     settings: AppSettings.Snapshot,
     onSettingsChange: (AppSettings.Snapshot) -> Unit = {},
-    onEditRules: () -> Unit,
     onOpenSettings: () -> Unit = {},
     showPreview: Boolean,
     onShowPreviewChange: (Boolean) -> Unit,
-    apps: List<AppProfile> = emptyList(),
-    onSelectApp: (String) -> Unit = {},
-    onManageApp: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var showShizukuGuide by remember { mutableStateOf(false) }
     val c = LspTheme.colors
     val ready = screen.connected && screen.displayId >= 0
     val steps = profile?.enabledTasks?.flatMap { t -> t.rules.map { t to it } }?.filter { it.second.enabled } ?: emptyList()
     val switchLocked = auto.running
 
     val frame by VirtualScreenClient.livePreviewFrame.collectAsState()
-    val canOverlay = rememberOverlayPermission()
+    val profitState by ProfitRepository.state.collectAsState()
+    val perm = rememberPermSnapshot()
+    val dfmInstalled = remember(context) {
+        context.packageManager.getLaunchIntentForPackage("com.tencent.tmgp.dfm") != null
+    }
+    var editingStation by remember { mutableStateOf<AppSettings.DfmStationConfig?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var cropBusy by remember { mutableStateOf(false) }
-    var toolBusy by remember { mutableStateOf(false) }
-    var dispCfg by remember { mutableStateOf(VirtualDisplayConfig.load(context)) }
     var sessionActive by remember { mutableStateOf(false) }
-    var pendingEnableAlwaysOverlay by remember { mutableStateOf(false) }
     var conflictAppToRestart by remember { mutableStateOf<AppProfile?>(null) }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
 
-    LaunchedEffect(auto.running) {
-        if (auto.running) sessionActive = true
+    // 每 30 秒刷新一次当前时间，驱动 4 个制造台剩余倒计时动态更新
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
     }
 
-    // 从系统悬浮窗授权页返回且权限已允许时，自动完成「开启悬浮球」操作，无需再点第二次！
-    LaunchedEffect(canOverlay, pendingEnableAlwaysOverlay) {
-        if (canOverlay && pendingEnableAlwaysOverlay) {
-            pendingEnableAlwaysOverlay = false
-            onSettingsChange(settings.copy(panel = AppSettings.Panel.ALWAYS))
-            OverlayPanel.show(context)
-            Toast.makeText(context, "悬浮窗权限已生效，悬浮球已常驻", Toast.LENGTH_SHORT).show()
+    LaunchedEffect(Unit) {
+        ProfitRepository.init(context)
+        if (profitState.source == ProfitRepository.DataSource.FALLBACK) {
+            val fresh = ProfitRepository.refresh(context)
+            val synced = AppSettings.load(context)
+            if (synced.dfmStations != settings.dfmStations) {
+                onSettingsChange(settings.copy(dfmStations = synced.dfmStations))
+            }
+        }
+    }
+
+    LaunchedEffect(auto.running) {
+        if (auto.running) {
+            sessionActive = true
+        } else {
+            // 运行结束后同步自动识别到的制造台真实等级（Lv.1~3）到首页显示
+            val latest = AppSettings.load(context)
+            if (latest.dfmStations != settings.dfmStations) {
+                onSettingsChange(settings.copy(dfmStations = latest.dfmStations))
+            }
         }
     }
 
@@ -220,9 +230,10 @@ fun RunPage(
         auto.finished -> "累计点击 ${auto.tapCount} 次 · 可随时关闭副屏"
         !shizuku.hasShellPower -> "前往设置授权 Shizuku 后即可创建后台副屏"
         profile != null && steps.isNotEmpty() ->
-            "Shizuku uid=${shizuku.uid} · ${profile.title}（${steps.size} 步 · 阈值 ${(settings.threshold * 100).toInt()}%）"
+            "Shizuku uid=${shizuku.uid} · ${profile.title}（${steps.size} 步 · 阈值 ${(settings.threshold * 100).toInt()}%）" +
+                if (!dfmInstalled && !settings.debugMode) " · 未检测到三角洲客户端" else ""
         profile != null -> "「${profile.title}」还没有启用的步骤"
-        else -> "先去「步骤」页添加一个目标应用吧"
+        else -> "正在准备三角洲行动配置…"
     }
 
     Column(
@@ -250,10 +261,10 @@ fun RunPage(
             )
             Text("小替", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = c.onSurface, modifier = Modifier.weight(1f))
             LspBadge(
-                text = if (shizuku.hasShellPower) "已就绪" else "未就绪",
+                text = if (shizuku.hasShellPower) "已就绪" else "未就绪 · 点我看引导",
                 bg = if (shizuku.hasShellPower) c.primaryContainer else c.errorContainer,
                 fg = if (shizuku.hasShellPower) c.onPrimaryContainer else c.onErrorContainer,
-                onClick = onOpenSettings,
+                onClick = if (shizuku.hasShellPower) onOpenSettings else { -> showShizukuGuide = true },
             )
         }
 
@@ -261,11 +272,48 @@ fun RunPage(
             modifier = Modifier.padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // ── ⓪ 待处理权限提醒卡（全开后自动动画收起） ──
+            val missingPermItems = buildList {
+                if (!shizuku.hasShellPower) add("Shizuku 未授权" to { showShizukuGuide = true })
+                if (!perm.canOverlay) add("悬浮窗权限（随时看副屏）" to { openOverlayPermissionSettings(context) })
+                if (!perm.batteryIgnored) add("忽略电池优化（防杀后台）" to { openBatteryOptimizationSettings(context) })
+                if (!perm.exactAlarmOk) add("精确闹钟（定时收菜）" to { openExactAlarmSettings(context) })
+            }
+            AnimatedVisibility(
+                visible = missingPermItems.isNotEmpty(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                LspCard(containerColor = c.warningContainer) {
+                    Text(
+                        "待处理权限（${missingPermItems.size} 项）",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = c.onWarningContainer,
+                    )
+                    missingPermItems.forEach { (label, go) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(label, fontSize = 12.sp, color = c.onWarningContainer, modifier = Modifier.weight(1f))
+                            LspBadge(
+                                text = "去开启",
+                                bg = c.surface,
+                                fg = c.onSurface,
+                                onClick = go,
+                            )
+                        }
+                    }
+                }
+            }
+
             // ── ① LSPosed 招牌顶部激活状态卡 + 主操作按钮 ──
             LspCard(
                 containerColor = bannerBg,
                 contentPadding = PaddingValues(18.dp),
-                onClick = if (!shizuku.hasShellPower) onOpenSettings else null,
+                onClick = if (!shizuku.hasShellPower) { -> showShizukuGuide = true } else null,
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -386,50 +434,50 @@ fun RunPage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(actionBg.copy(alpha = if (canPress) 1f else 0.45f))
-                        .then(
-                            if (canPress) {
-                                Modifier.pointerInput(sessionOn, profile, settings) {
-                                    detectTapGestures {
-                                        if (sessionOn) {
-                                            onShowPreviewChange(false)
-                                            AutomationRunner.reset()
-                                            if (settings.panel == AppSettings.Panel.OVERLAY) {
-                                                OverlayPanel.hide()
+                        .lspPressBounce(
+                            enabled = canPress,
+                            pressedScale = 0.96f,
+                            onClick = if (canPress) {
+                                {
+                                    if (sessionOn) {
+                                        onShowPreviewChange(false)
+                                        AutomationRunner.reset()
+                                        if (settings.panel == AppSettings.Panel.OVERLAY) {
+                                            OverlayPanel.hide()
+                                        }
+                                        val pkg = profile?.packageName.orEmpty()
+                                        scope.launch(Dispatchers.IO) {
+                                            if (settings.killOnClose) {
+                                                VirtualScreenClient.destroyDisplayAndStop(pkg)
+                                            } else {
+                                                VirtualScreenClient.destroyDisplay()
                                             }
-                                            val pkg = profile?.packageName.orEmpty()
-                                            scope.launch(Dispatchers.IO) {
-                                                if (settings.killOnClose) {
-                                                    VirtualScreenClient.destroyDisplayAndStop(pkg)
-                                                } else {
-                                                    VirtualScreenClient.destroyDisplay()
+                                        }
+                                        sessionActive = false
+                                    } else {
+                                        scope.launch {
+                                            val p = profile ?: return@launch
+                                            if (!screen.connected && !VirtualScreenClient.bind()) return@launch
+                                            if (!screen.connected) delay(500)
+                                            val onMain = if (p.packageName.isNotBlank()) {
+                                                withContext(Dispatchers.IO) {
+                                                    VirtualScreenClient.isPackageRunningOnMain(p.packageName)
                                                 }
+                                            } else {
+                                                false
                                             }
-                                            sessionActive = false
-                                        } else {
-                                            scope.launch {
-                                                val p = profile ?: return@launch
-                                                if (!screen.connected && !VirtualScreenClient.bind()) return@launch
-                                                if (!screen.connected) delay(500)
-                                                val onMain = if (p.packageName.isNotBlank()) {
-                                                    withContext(Dispatchers.IO) {
-                                                        VirtualScreenClient.isPackageRunningOnMain(p.packageName)
-                                                    }
-                                                } else {
-                                                    false
-                                                }
-                                                if (onMain) {
-                                                    conflictAppToRestart = p
-                                                } else {
-                                                    launchAndStart(p, forceColdStart = false)
-                                                }
+                                            if (onMain) {
+                                                conflictAppToRestart = p
+                                            } else {
+                                                launchAndStart(p, forceColdStart = false)
                                             }
                                         }
                                     }
                                 }
-                            } else Modifier,
-                        ),
+                            } else null,
+                        )
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(actionBg.copy(alpha = if (canPress) 1f else 0.45f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -475,13 +523,36 @@ fun RunPage(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("虚拟副屏", fontSize = 12.sp, color = c.onSurfaceVariant)
-                        if (ready) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                if (showPreview) "收起" else "预览",
+                                "悬浮窗",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = c.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        if (OverlayPanel.canShow(context)) {
+                                            OverlayPanel.show(context, startExpanded = ready)
+                                            Toast.makeText(context, "已启动悬浮窗", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            openOverlayPermissionSettings(context)
+                                            Toast.makeText(context, "请先授予悬浮窗权限", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
                             )
+                            if (ready) {
+                                Text(
+                                    if (showPreview) "收起" else "预览",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.primary,
+                                )
+                            }
                         }
                     }
                     Text(
@@ -538,60 +609,113 @@ fun RunPage(
                 }
             }
 
-            // ── ③ 目标应用选择卡 ──
+            // ── ②.5 特勤处 4 制造台收菜与实时利润续造配置 ──
             LspCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("目标应用", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface, modifier = Modifier.weight(1f))
-                    if (profile != null) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("特勤处收菜配置", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface)
+                        Text(
+                            "${profitState.source.label} · ${profitState.formattedTime()}",
+                            fontSize = 11.sp,
+                            color = c.onSurfaceVariant,
+                        )
+                    }
+                    LspBadge(
+                        text = if (profitState.refreshing) "刷新中…" else "刷新物价",
+                        bg = c.primaryContainer,
+                        fg = c.onPrimaryContainer,
+                        onClick = if (!profitState.refreshing) {
+                            {
+                                scope.launch {
+                                    val fresh = ProfitRepository.refresh(context)
+                                    val synced = AppSettings.load(context)
+                                    onSettingsChange(settings.copy(dfmStations = synced.dfmStations))
+                                    val msg = if (fresh.error.isBlank()) "已更新 moligod.com 实时利润排行" else fresh.error
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        } else null,
+                    )
+                }
+                if (profitState.error.isNotBlank()) {
+                    Text(profitState.error, fontSize = 11.sp, color = c.warning)
+                }
+                settings.dfmStations.forEach { st ->
+                    val ranked = remember(st.id, st.level, st.excludedItems, profitState) {
+                        profitState.rankedForStation(st.id, st.level, st.excludedItems)
+                    }
+                    val activeItem = if (st.autoProfit) {
+                        ranked.firstOrNull()?.name ?: st.effectiveSelectedItem()
+                    } else {
+                        st.selectedItem.trim()
+                    }
+                    val badgeLabel = when {
+                        st.autoProfit && activeItem.isNotBlank() -> "自动最赚：$activeItem ›"
+                        st.autoProfit -> "自动最赚 ›"
+                        activeItem.isNotBlank() -> "续造：$activeItem ›"
+                        else -> "仅收菜 ›"
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        androidx.compose.material3.Checkbox(
+                            checked = st.enabled,
+                            enabled = !switchLocked,
+                            onCheckedChange = { ck ->
+                                val next = settings.dfmStations.map {
+                                    if (it.id == st.id) it.copy(enabled = ck) else it
+                                }
+                                onSettingsChange(settings.copy(dfmStations = next))
+                            },
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "${st.name} · Lv.${st.level}",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (st.enabled) c.onSurface else c.onSurfaceVariant,
+                            )
+                            val remainText = formatStationRemain(st.finishAtMs, nowMs)
+                            if (remainText != null) {
+                                Text(
+                                    remainText.first,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (remainText.second) c.primary else c.onSurfaceVariant,
+                                )
+                            } else {
+                                val topProfit = ranked.firstOrNull { it.name.equals(activeItem, ignoreCase = true) }
+                                if (topProfit != null && activeItem.isNotBlank()) {
+                                    Text(
+                                        "约 ${topProfit.profitPerHour}/时 · 耗时 ${topProfit.periodText}",
+                                        fontSize = 11.sp,
+                                        color = c.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
                         LspBadge(
-                            text = "管理步骤 ›",
-                            bg = c.primaryContainer,
-                            fg = c.onPrimaryContainer,
-                            onClick = if (!switchLocked) ({ onManageApp(profile.packageName) }) else null,
+                            text = badgeLabel,
+                            bg = if (activeItem.isBlank()) c.surfaceVariant else c.primaryContainer,
+                            fg = if (activeItem.isBlank()) c.onSurfaceVariant else c.onPrimaryContainer,
+                            onClick = if (!switchLocked) ({ editingStation = st }) else null,
                         )
                     }
                 }
-
-                if (apps.isEmpty()) {
-                    Text("暂未配置目标应用，前往步骤页添加后即可运行。", fontSize = 12.sp, color = c.onSurfaceVariant)
-                    LspButton(
-                        text = "+ 添加应用",
-                        kind = LspButtonKind.TONAL,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onEditRules,
-                    )
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        apps.forEach { p ->
-                            val selected = p.packageName == profile?.packageName
-                            LspChip(
-                                text = p.title,
-                                subtitle = "${p.stepTotal}步",
-                                selected = selected,
-                                enabled = !switchLocked || selected,
-                                onClick = { onSelectApp(p.packageName) },
-                                leading = {
-                                    CozyAppIcon(
-                                        packageName = p.packageName,
-                                        label = p.title,
-                                        size = 22.dp,
-                                    )
-                                },
-                            )
-                        }
-                    }
-                    if (switchLocked) {
-                        Text("运行中，请先停止后再切换应用", fontSize = 11.sp, color = c.warning)
-                    }
-                }
+                LspDivider()
+                LspSwitchRow(
+                    title = "材料不足时自动购买补齐",
+                    summary = if (settings.autoBuyMaterials) "开启后缺材料将自动点击补齐，请注意哈夫币余额" else "关闭时遇到缺材料将跳过当前台子并发通知提醒",
+                    checked = settings.autoBuyMaterials,
+                    enabled = !switchLocked,
+                    onCheckedChange = { onSettingsChange(settings.copy(autoBuyMaterials = it)) },
+                )
             }
 
             // ── ④ 执行动态（有记录时展示） ──
@@ -614,206 +738,6 @@ fun RunPage(
                     }
                 }
             }
-
-            // ── ⑤ 快捷工具箱（2×3 常用高频工具） ──
-            LspCard {
-                Text("快捷工具", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface)
-                Text(
-                    "悬浮球、一站式截屏、视觉示教录制、副屏方向与规则备份一键直达。",
-                    fontSize = 12.sp,
-                    color = c.onSurfaceVariant,
-                )
-                val alwaysOn = settings.panel == AppSettings.Panel.ALWAYS && canOverlay
-                // 第 1 行：悬浮球 + 一站式截屏
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    LspButton(
-                        text = if (alwaysOn) "悬浮球已常驻" else "开启悬浮球",
-                        kind = if (alwaysOn) LspButtonKind.TONAL else LspButtonKind.OUTLINED,
-                        height = 40.dp,
-                        fontSize = 13,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            if (!canOverlay) {
-                                pendingEnableAlwaysOverlay = true
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                            Uri.parse("package:${context.packageName}"),
-                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                    )
-                                }
-                                Toast.makeText(context, "请先授予「显示在其他应用上层」权限，开启后返回即自动生效", Toast.LENGTH_LONG).show()
-                            } else if (alwaysOn) {
-                                onSettingsChange(settings.copy(panel = AppSettings.Panel.IN_APP))
-                                OverlayPanel.hide()
-                            } else {
-                                onSettingsChange(settings.copy(panel = AppSettings.Panel.ALWAYS))
-                                OverlayPanel.show(context)
-                                Toast.makeText(context, "悬浮球已常驻，随时可点开截屏建点", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                    )
-                    LspButton(
-                        text = if (cropBusy) "截屏中…" else "一站式截屏",
-                        enabled = !cropBusy && screen.connected,
-                        kind = LspButtonKind.PRIMARY,
-                        height = 40.dp,
-                        fontSize = 13,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            cropBusy = true
-                            scope.launch {
-                                val useMain = if (ready) settings.cropMainScreen else true
-                                CaptureBridge.captureAndOpenCropper(context, useMainScreen = useMain)
-                                cropBusy = false
-                            }
-                        },
-                    )
-                }
-                // 第 2 行：录制示教 + 副屏横/竖屏切换
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    LspButton(
-                        text = "录制示教",
-                        enabled = !toolBusy && !auto.running && shizuku.hasShellPower,
-                        kind = LspButtonKind.TONAL,
-                        height = 40.dp,
-                        fontSize = 13,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val p = profile
-                            if (p == null) {
-                                Toast.makeText(context, "请先在「步骤」页添加一个目标应用", Toast.LENGTH_SHORT).show()
-                                return@LspButton
-                            }
-                            if (!OverlayPanel.canShow(context)) {
-                                Toast.makeText(context, "请先授予悬浮窗权限，示教录制在小窗副屏画面内进行", Toast.LENGTH_LONG).show()
-                                return@LspButton
-                            }
-                            toolBusy = true
-                            scope.launch {
-                                try {
-                                    if (!screen.connected) {
-                                        if (!VirtualScreenClient.bind()) return@launch
-                                        delay(450)
-                                    }
-                                    if (!ready) {
-                                        val cfg = VirtualDisplayConfig.load(context)
-                                        withContext(Dispatchers.IO) {
-                                            VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
-                                        }
-                                        delay(800)
-                                        if (p.packageName.isNotBlank()) {
-                                            withContext(Dispatchers.IO) {
-                                                VirtualScreenClient.launchPackage(p.packageName)
-                                            }
-                                        }
-                                    }
-                                    TeachRecorder.startRecording(p.packageName)
-                                    OverlayPanel.show(context, startExpanded = true)
-                                    Toast.makeText(context, "已进入示教录制，直接在悬浮小窗副屏画面操作即可", Toast.LENGTH_LONG).show()
-                                } finally {
-                                    toolBusy = false
-                                }
-                            }
-                        },
-                    )
-                    LspButton(
-                        text = if (dispCfg.isLandscape) "副屏：横屏" else "副屏：竖屏",
-                        enabled = !toolBusy && !auto.running,
-                        kind = LspButtonKind.OUTLINED,
-                        height = 40.dp,
-                        fontSize = 13,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val nextLandscape = !dispCfg.isLandscape
-                            val updated = VirtualDisplayConfig.setOrientationPreset(context, nextLandscape)
-                            dispCfg = updated
-                            val modeLabel = if (updated.isLandscape) "横屏 (${updated.width}×${updated.height})" else "竖屏 (${updated.width}×${updated.height})"
-                            if (ready) {
-                                toolBusy = true
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) {
-                                            VirtualScreenClient.destroyDisplay()
-                                            VirtualScreenClient.createDisplay(updated.width, updated.height, updated.densityDpi)
-                                        }
-                                        Toast.makeText(context, "已切换并重建为$modeLabel", Toast.LENGTH_SHORT).show()
-                                    } finally {
-                                        toolBusy = false
-                                    }
-                                }
-                            } else {
-                                Toast.makeText(context, "已切换副屏预设为$modeLabel", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                    )
-                }
-                // 第 3 行：预开/关闭副屏 + 导出规则备份
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    LspButton(
-                        text = if (ready) "关闭副屏" else "预开副屏",
-                        enabled = !toolBusy && !busy && shizuku.hasShellPower,
-                        kind = if (ready) LspButtonKind.DANGER else LspButtonKind.OUTLINED,
-                        height = 40.dp,
-                        fontSize = 13,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            toolBusy = true
-                            scope.launch {
-                                try {
-                                    if (ready) {
-                                        onShowPreviewChange(false)
-                                        AutomationRunner.reset()
-                                        withContext(Dispatchers.IO) { VirtualScreenClient.destroyDisplay() }
-                                        sessionActive = false
-                                        Toast.makeText(context, "已关闭虚拟副屏", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        if (!screen.connected) {
-                                            if (!VirtualScreenClient.bind()) return@launch
-                                            delay(450)
-                                        }
-                                        val cfg = VirtualDisplayConfig.load(context)
-                                        dispCfg = cfg
-                                        withContext(Dispatchers.IO) {
-                                            VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
-                                        }
-                                        Toast.makeText(context, "已创建后台虚拟副屏", Toast.LENGTH_SHORT).show()
-                                    }
-                                } finally {
-                                    toolBusy = false
-                                }
-                            }
-                        },
-                    )
-                    LspButton(
-                        text = "导出规则备份",
-                        enabled = apps.isNotEmpty(),
-                        kind = LspButtonKind.OUTLINED,
-                        height = 40.dp,
-                        fontSize = 13,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("xiaoti_rules", AppStore.exportJson(apps)))
-                            Toast.makeText(
-                                context,
-                                "已复制 ${apps.size} 个应用（共 ${apps.sumOf { it.stepTotal }} 步）的规则备份",
-                                Toast.LENGTH_LONG,
-                            ).show()
-                        },
-                    )
-                }
-            }
         }
     }
 
@@ -832,6 +756,218 @@ fun RunPage(
             onDismiss = { conflictAppToRestart = null },
         )
     }
+
+    if (showShizukuGuide) {
+        LspDialog(onDismissRequest = { showShizukuGuide = false }) {
+            Text("3 步开启 Shizuku", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
+            Text(
+                "小替需要 Shizuku 提供的系统级隐身副屏与模拟点击权限，无需 Root。",
+                fontSize = 12.sp,
+                color = c.onSurfaceVariant,
+            )
+            LspCard(containerColor = c.surfaceVariant, contentPadding = PaddingValues(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("1. 安装并打开 Shizuku（可在 GitHub / 酷安下载）", fontSize = 13.sp, color = c.onSurface)
+                    Text("2. 手机开启「开发者选项 → 无线调试」，在 Shizuku 中完成配对并点启动", fontSize = 13.sp, color = c.onSurface)
+                    Text("3. 回到小替，点击下方「前往授权」，允许小替使用 Shizuku", fontSize = 13.sp, color = c.onSurface)
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                LspButton("稍后再说", kind = LspButtonKind.OUTLINED, modifier = Modifier.weight(1f), onClick = { showShizukuGuide = false })
+                LspButton("前往设置/授权", kind = LspButtonKind.PRIMARY, modifier = Modifier.weight(1f), onClick = { showShizukuGuide = false; onOpenSettings() })
+            }
+        }
+    }
+
+    editingStation?.let { st ->
+        var searchQuery by remember(st.id) { mutableStateOf("") }
+        var localSelected by remember(st.id) { mutableStateOf(st.selectedItem) }
+        var localAutoProfit by remember(st.id) { mutableStateOf(st.autoProfit) }
+        var localLevel by remember(st.id) { mutableStateOf(st.level) }
+        var localExcluded by remember(st.id) { mutableStateOf(st.excludedItems) }
+
+        val ranked = remember(st.id, localLevel, localExcluded, profitState) {
+            profitState.rankedForStation(st.id, localLevel, localExcluded)
+        }
+        val filtered = remember(ranked, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) ranked
+            else ranked.filter { it.name.contains(q, ignoreCase = true) }
+        }
+
+        fun commitAndClose(
+            selected: String = localSelected,
+            autoProfit: Boolean = localAutoProfit,
+            level: Int = localLevel,
+            excluded: List<String> = localExcluded,
+        ) {
+            val topNames = profitState.rankedForStation(st.id, level, excluded).take(8).map { it.name }
+            val next = settings.dfmStations.map {
+                if (it.id == st.id) {
+                    it.copy(
+                        selectedItem = selected,
+                        autoProfit = autoProfit,
+                        level = level,
+                        excludedItems = excluded,
+                        recommendedItems = topNames,
+                    )
+                } else it
+            }
+            onSettingsChange(settings.copy(dfmStations = next))
+            editingStation = null
+        }
+
+        LspDialog(onDismissRequest = { commitAndClose() }) {
+            Text("${st.name} · 续造与利润选品", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
+
+            // 制造台等级过滤
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("制造台等级", fontSize = 12.sp, color = c.onSurfaceVariant)
+                listOf(1, 2, 3).forEach { lv ->
+                    LspChip(
+                        text = "Lv.$lv",
+                        selected = localLevel == lv,
+                        modifier = Modifier.weight(1f),
+                        onClick = { localLevel = lv },
+                    )
+                }
+            }
+
+            // 快捷模式：自动最赚 / 仅收菜
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LspChip(
+                    text = "自动造最赚（第 1 名）",
+                    selected = localAutoProfit,
+                    modifier = Modifier.weight(1.25f),
+                    onClick = {
+                        localAutoProfit = true
+                        commitAndClose(autoProfit = true)
+                    },
+                )
+                LspChip(
+                    text = "仅收菜",
+                    selected = !localAutoProfit && localSelected.isBlank(),
+                    modifier = Modifier.weight(0.75f),
+                    onClick = {
+                        localAutoProfit = false
+                        localSelected = ""
+                        commitAndClose(selected = "", autoProfit = false)
+                    },
+                )
+            }
+
+            // 顶部快捷搜索过滤
+            LspTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = "搜索${st.name}全部 ${ranked.size} 件道具…",
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Text(
+                "共 ${filtered.size} 件 · 按每小时利润排序（点选即锁定；长按拉黑未解锁）",
+                fontSize = 11.sp,
+                color = c.onSurfaceVariant,
+            )
+
+            // 全量可上下滚动道具清单
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(230.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (filtered.isEmpty()) {
+                    Text(
+                        "没有匹配的道具，请调整搜索词或制造台等级。",
+                        fontSize = 12.sp,
+                        color = c.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
+                } else {
+                    filtered.forEach { item ->
+                        val isPicked = !localAutoProfit && localSelected.equals(item.name, ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isPicked) c.primaryContainer else c.surfaceVariant)
+                                .pointerInput(item.name) {
+                                    detectTapGestures(
+                                        onTap = {
+                                            localAutoProfit = false
+                                            localSelected = item.name
+                                            commitAndClose(selected = item.name, autoProfit = false)
+                                        },
+                                        onLongPress = {
+                                            if (item.name !in localExcluded) {
+                                                localExcluded = localExcluded + item.name
+                                                Toast.makeText(context, "已拉黑「${item.name}」（自动推荐将跳过）", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                    )
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    item.name,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isPicked) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isPicked) c.onPrimaryContainer else c.onSurface,
+                                )
+                                Text(
+                                    "Lv.${item.requiredLevel} · 耗时 ${item.periodText}",
+                                    fontSize = 11.sp,
+                                    color = if (isPicked) c.onPrimaryContainer.copy(alpha = 0.8f) else c.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                "${item.profitPerHour}/h",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isPicked) c.onPrimaryContainer else c.primary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (localExcluded.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "已排除 ${localExcluded.size} 个未解锁/拉黑道具",
+                        fontSize = 11.sp,
+                        color = c.warning,
+                    )
+                    LspBadge(
+                        text = "清空排除",
+                        bg = c.surfaceVariant,
+                        fg = c.onSurfaceVariant,
+                        onClick = { localExcluded = emptyList() },
+                    )
+                }
+            }
+
+            LspButton(
+                text = "保存",
+                kind = LspButtonKind.PRIMARY,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { commitAndClose() },
+            )
+        }
+    }
 }
 
 @Composable
@@ -841,6 +977,7 @@ private fun PreviewBox(
     onTap: (Float, Float) -> Unit,
     onSwipe: (Float, Float, Float, Float, Int) -> Unit = { _, _, _, _, _ -> },
 ) {
+    var showShizukuGuide by remember { mutableStateOf(false) }
     val c = LspTheme.colors
     var ripple by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(ripple) {
@@ -923,4 +1060,22 @@ private fun fitRatio(imgW: Int, imgH: Int, boxW: Float, boxH: Float, offset: Off
     if (offset.x < left || offset.x > left + drawW) return null
     if (offset.y < top || offset.y > top + drawH) return null
     return ((offset.x - left) / drawW).coerceIn(0f, 1f) to ((offset.y - top) / drawH).coerceIn(0f, 1f)
+}
+
+/** 返回 (展示文案, 是否高亮)；finishAtMs <= 0 返回 null */
+private fun formatStationRemain(finishAtMs: Long, nowMs: Long): Pair<String, Boolean>? {
+    if (finishAtMs <= 0L) return null
+    val remMs = finishAtMs - nowMs
+    if (remMs <= 0L) return "已造好 · 可领取" to true
+    val totalMin = ((remMs + 59_999L) / 60_000L).toInt()
+    val h = totalMin / 60
+    val m = totalMin % 60
+    val remStr = when {
+        h > 0 && m > 0 -> "${h}h ${m}m"
+        h > 0 -> "${h}h"
+        else -> "${m}m"
+    }
+    val finishClock = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+        .format(java.util.Date(finishAtMs))
+    return "制造中 · 剩 $remStr（$finishClock 完成）" to false
 }

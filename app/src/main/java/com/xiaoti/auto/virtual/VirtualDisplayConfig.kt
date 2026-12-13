@@ -91,8 +91,8 @@ data class VirtualDisplayConfig(
             if (m.widthPixels > 0 && m.heightPixels > 0) m else null
         }.getOrNull()
 
-        /** 按本机屏幕等比算一份副屏配置（默认竖屏；landscape=true 为横屏游戏模式） */
-        fun deviceDefault(context: Context, landscape: Boolean = false): VirtualDisplayConfig {
+        /** 按本机屏幕等比算一份副屏配置（默认横屏 16:9 游戏模式；landscape=false 为竖屏） */
+        fun deviceDefault(context: Context, landscape: Boolean = true): VirtualDisplayConfig {
             val m = readPhysicalMetrics(context)
             if (m != null) {
                 val longSide = maxOf(m.widthPixels, m.heightPixels)
@@ -131,7 +131,7 @@ data class VirtualDisplayConfig(
 
         fun load(context: Context): VirtualDisplayConfig {
             val p = prefs(context)
-            val savedLandscape = p.getBoolean(KEY_LANDSCAPE, false)
+            val savedLandscape = p.getBoolean(KEY_LANDSCAPE, true)
             if (!p.contains(KEY_WIDTH)) {
                 return deviceDefault(context, landscape = savedLandscape).copy(
                     launchComponent = p.getString(KEY_COMPONENT, DEFAULT_COMPONENT).orEmpty(),

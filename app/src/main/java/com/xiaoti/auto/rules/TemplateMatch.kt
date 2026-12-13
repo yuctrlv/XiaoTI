@@ -77,8 +77,20 @@ object TemplateStore {
         loadNamed(context, "$ruleId.png")
 
     fun loadNamed(context: Context, fileName: String): Bitmap? = runCatching {
-        val f = fileNamed(context, fileName)
-        if (f == null || !f.isFile) null else BitmapFactory.decodeFile(f.absolutePath)
+        val name = fileName.trim().substringAfterLast('/').substringAfterLast('\\')
+        if (name.isBlank() || name == "." || name == "..") return@runCatching null
+        // 1. 优先外部热更模板目录（电脑标注台 adb push 直接生效，免重装）
+        val ext = context.getExternalFilesDir(null)?.let { File(it, "templates/$name") }
+        if (ext != null && ext.isFile) {
+            return@runCatching BitmapFactory.decodeFile(ext.absolutePath)
+        }
+        // 2. 应用私有模板目录
+        val f = fileNamed(context, name)
+        if (f != null && f.isFile) {
+            return@runCatching BitmapFactory.decodeFile(f.absolutePath)
+        }
+        // 3. 内置 assets/dfm/templates/
+        context.assets.open("dfm/templates/$name").use { BitmapFactory.decodeStream(it) }
     }.getOrNull()
 
     fun delete(context: Context, ruleId: String) {

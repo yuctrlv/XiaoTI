@@ -172,6 +172,81 @@ public class RunnerPolicyTest {
                 && !P.allowLookaheadDuringStep(RepeatKind.UNTIL_GONE, 1, 1, true, 2, false, true)
                 && P.allowLookaheadDuringStep(RepeatKind.TIMES, 5, 0, true, 2, false, true));
 
+        // ── 11. v2.0 Scroll bottom detection, page cache plan, loop guard, humanize offset ──
+        check("isScrollBottomReached triggers when frame diff <= 2.5%",
+            P.isScrollBottomReached(0.0f, 2.5f)
+                && P.isScrollBottomReached(2.5f, 2.5f)
+                && !P.isScrollBottomReached(12.3f, 2.5f)
+                && !P.isScrollBottomReached(-1f, 2.5f));
+        check("planScrollPages prioritizes remembered page then scans remaining",
+            P.planScrollPages(4, 5).equals(Arrays.asList(4, 1, 2, 3, 5))
+                && P.planScrollPages(0, 3).equals(Arrays.asList(1, 2, 3)));
+        check("shouldTriggerLoopGuard triggers on >= 5 hits inside 60s window",
+            P.shouldTriggerLoopGuard(Arrays.asList(10_000L, 20_000L, 30_000L, 40_000L, 50_000L), 60_000L, 60_000L, 5)
+                && !P.shouldTriggerLoopGuard(Arrays.asList(1_000L, 20_000L, 30_000L, 40_000L, 50_000L), 70_000L, 60_000L, 5));
+        kotlin.Pair<Float, Float> hOff = P.humanizeOffset(0.5f, 0.5f, 0.01f, 1.0f, -1.0f);
+        check("humanizeOffset stays clamped and shifts by radius",
+            Math.abs(hOff.getFirst() - 0.51f) < 0.0001f && Math.abs(hOff.getSecond() - 0.49f) < 0.0001f);
+        kotlin.Pair<Float, Float> hClamp = P.humanizeOffset(0.995f, 0.005f, 0.02f, 1.0f, -1.0f);
+        check("humanizeOffset clamps to [0.01, 0.99]",
+            hClamp.getFirst() <= 0.99f && hClamp.getSecond() >= 0.01f);
+
+        kotlin.Pair<Float, Float> safeTap = P.computeSafeBoxTap(0.2f, 0.4f, 0.6f, 0.8f, 0.25f, 0.25f, 0.75f, 0.75f, 0.5f, 0.5f);
+        check("computeSafeBoxTap maps center of safe sub-box accurately across resolutions",
+            Math.abs(safeTap.getFirst() - 0.4f) < 0.001f && Math.abs(safeTap.getSecond() - 0.6f) < 0.001f);
+
+        // ── 12. Stage isolation & foreground station/craft linkage ──
+        List<RunnerPolicy.StageRuleMeta> metas = Arrays.asList(
+            new RunnerPolicy.StageRuleMeta("r_enter", "进入特勤处", true, false, "", ""),
+            new RunnerPolicy.StageRuleMeta("r_wb_col", "工作台-收菜", true, false, "workbench", "collect"),
+            new RunnerPolicy.StageRuleMeta("r_wb_m62", "工作台-造M62", true, false, "workbench", "craft:M62"),
+            new RunnerPolicy.StageRuleMeta("r_wb_rip", "工作台-造RIP", true, false, "workbench", "craft:RIP"),
+            new RunnerPolicy.StageRuleMeta("r_arm_col", "防具台-收菜", true, false, "armor", "collect")
+        );
+        Set<String> enabledSt = Collections.singleton("workbench");
+        Map<String, String> craftSel = Collections.singletonMap("workbench", "M62");
+        List<RunnerPolicy.StageSlice> slices = P.buildExecutionStages(metas, enabledSt, craftSel);
+        check("buildExecutionStages isolates groups, skips unchecked armor, and keeps only selected craft:M62",
+            slices.size() == 3
+                && "进入特勤处".equals(slices.get(0).getStageName())
+                && "工作台-收菜".equals(slices.get(1).getStageName())
+                && "工作台-造M62".equals(slices.get(2).getStageName()));
+        List<RunnerPolicy.StageSlice> collectOnly = P.buildExecutionStages(metas, enabledSt, Collections.singletonMap("workbench", ""));
+        check("buildExecutionStages skips all craft:* stages when station is collect-only",
+            collectOnly.size() == 2);
+
+        List<RunnerPolicy.StageRuleMeta> slotMetas = Arrays.asList(
+            new RunnerPolicy.StageRuleMeta("s_col", "工作台", true, false, "workbench", "collect"),
+            new RunnerPolicy.StageRuleMeta("s_slot", "工作台", true, false, "workbench", "craft_slot"),
+            new RunnerPolicy.StageRuleMeta("s_after", "工作台", true, false, "workbench", "craft_after")
+        );
+        check("buildExecutionStages skips craft_slot and craft_after when station is collect-only",
+            P.buildExecutionStages(slotMetas, enabledSt, Collections.singletonMap("workbench", "")).get(0).getRuleIds().size() == 1
+                && P.buildExecutionStages(slotMetas, enabledSt, craftSel).get(0).getRuleIds().size() == 3);
+
+        // ── 13. Countdown OCR parser ──
+        check("parseCountdownSeconds parses HH:MM:SS, MM:SS, Chinese formats and rejects invalid",
+            P.parseCountdownSeconds("剩余 03:42:15") == 13335L
+                && P.parseCountdownSeconds("45:12") == 2712L
+                && P.parseCountdownSeconds("2小时15分") == 8100L
+                && P.parseCountdownSeconds("制造中") == -1L);
+
+        // ── 14. Scroll bottom detection with OCR overlap guard ──
+        float diffPageOverlap = P.ocrLineOverlapRatio(
+            Arrays.asList("GT5野战背包", "H70夜视精英头盔", "DICH-9重型头盔", "全部类型", "52ms"),
+            Arrays.asList("特里克MAS2.0装甲", "GTO重型战术包", "D7战术背包", "全部类型", "53ms")
+        );
+        check("ocrLineOverlapRatio detects new page items even when header stays same",
+            diffPageOverlap >= 0f && diffPageOverlap < 0.5f);
+        check("isScrollBottomReachedWithOcr does NOT false-stop on dark list with 1.0% pixel diff when OCR changed",
+            !P.isScrollBottomReachedWithOcr(1.0f, diffPageOverlap, 2.5f, 0.85f));
+        float samePageOverlap = P.ocrLineOverlapRatio(
+            Arrays.asList("H09 防暴头盔", "GTO重型战术包", "D7战术背包", "全部类型"),
+            Arrays.asList("H09 防暴头盔", "GTO重型战术包", "D7战术背包", "全部类型")
+        );
+        check("isScrollBottomReachedWithOcr stops when both OCR is identical and pixel diff is low",
+            samePageOverlap >= 0.99f && P.isScrollBottomReachedWithOcr(0.8f, samePageOverlap, 2.5f, 0.85f));
+
         System.out.println("ALL " + passed + " JVM LOGIC TESTS PASSED!");
     }
 }

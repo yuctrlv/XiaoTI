@@ -1,92 +1,63 @@
-# 🤖 小替（XiaoTi Auto）
+<p align="center">
+  <img src="docs/mascot.jpg" width="180" style="border-radius: 28px;" alt="XiaoTi Mascot" />
+</p>
 
-**简体中文** | [English](README_EN.md)
+<h1 align="center">小替（XiaoTi Auto）</h1>
 
-> 基于 **Shizuku 后台虚拟副屏 + OpenCV 多尺度找图 + ML Kit 离线 OCR** 的 Android 本地自动化助手 ✨  
-> 🔒 **纯本地运行** · 不联网 · 不上传截图 · 不收集数据 · 主屏照常刷视频，目标应用在后台隐藏副屏里自己跑 🚀
+<p align="center">
+  <b>基于 Android 原生后台虚拟副屏的《三角洲行动》特勤处智能收菜与续造助手</b><br/>
+  <sub>无需电脑 · 免 Root · 不占主屏 · 纯本地离线视觉识别</sub>
+</p>
 
----
-
-## ✨ 核心亮点
-
-- 🖥️ **后台隐藏虚拟副屏（免 Root · Shizuku ADB / Root 双模式）**
-  - 按需创建虚拟副屏，启动 App 不占资源；支持一键切换 **竖屏 / 横屏** 预设并自动计算安全 DPI。
-  - **Direct Surface 直连抓帧（~18 FPS）**：零临时文件落盘，遇到横屏应用自动识别旋转角并扶正画面。
-  - **真后台静默点击**：通过 `InputManagerGlobal` 直接向副屏注入点击、滑动与返回键，停止销毁副屏时彻底清理，**绝不弹回主屏前台**。
-
-- 🧠 **双引擎视觉识别（OpenCV + 离线 OCR）**
-  - **两段式精准识别**：先确认「页面特征图」，再锁定「ROI 搜索区域」精准查找「目标按钮」，彻底告别跨页面误点 🎯
-  - **OpenCV 多尺度模板匹配**：覆盖 `0.28x ~ 2.60x` 致密尺度 + 局部精扫，不同分辨率截屏也能稳定命中。
-  - **ML Kit 离线中文 OCR**：适合纯文字按钮、换肤页面与长列表自动上滑找字，按需调度互不拖慢。
-
-- 🎬 **三种超省心录入姿势**
-  1. **🔴 视觉示教录制**：点开录制后在悬浮小窗里像平时一样正常点一遍，小替自动对每次点击位置做 OpenCV 边缘检测抠出按钮图，录完一键合并动作链或套循环！
-  2. **✂️ 悬浮小窗一站式框选**：悬浮球随时呼出，一键抓屏并在同一张图上框选「页面特征 + 目标按钮」，秒建识别步骤。
-  3. **🛠️ 专业步骤编辑器**：支持单步规则精调、多模板轮换、单卡连续动作链与独立阈值配置。
-
-- 📂 **清爽强大的流程编排**
-  - **📁 规则合集折叠**：把一长串零散步骤合并成可折叠的命名合集（如「前置准备」「日常领取」），支持整组开关、重命名与拆散。
-  - **🔁 灵活重复与循环**：支持**单步重识别重复**（指定遍数 / 点到消失 / 一直重复）、**多步循环块**（指定轮数或见到某步骤停止）以及**跑完续跑 / 循环运行**。
-  - **📦 完整备份迁移**：规则库支持一键导出 / 导入 JSON，换机或分享配置轻松搞定。
-
-- 🎨 **双风格极简界面 & 悬浮小窗**
-  - 内置 **Material You（MD3）** 与 **澎湃极简风** 双视觉风格，支持跟随系统 / 浅色 / 深色主题。
-  - 悬浮球支持自由拖拽、自动吸边与展开实时副屏操控，人工接管随时暂停或继续。
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android" alt="Android 8.0+" />
+  <img src="https://img.shields.io/badge/Shizuku-免Root后台副屏-4FA3FF?style=flat-square" alt="Shizuku" />
+  <img src="https://img.shields.io/badge/Vision-OpenCV%20%2B%20MLKit%20OCR-FFB020?style=flat-square" alt="OpenCV + OCR" />
+  <img src="https://img.shields.io/badge/Privacy-100%25%20本地离线-34C759?style=flat-square" alt="Local Offline" />
+  <img src="https://img.shields.io/badge/License-MIT-B69CFF?style=flat-square" alt="MIT License" />
+</p>
 
 ---
 
-## 🗂️ 项目结构
+## ✨ 核心特性
 
-```text
-app/src/main/
-├── aidl/com/xiaoti/auto/IXiaotiService.aidl   # App ↔ Shizuku 服务端跨进程接口
-└── java/com/xiaoti/auto/
-    ├── MainActivity.kt                        # 主入口与保活底部导航容器
-    ├── service/XiaotiUserService.kt           # 运行在 Shizuku Shell/Root 进程的服务端
-    ├── virtual/                               # 虚拟副屏生命周期、DPI 计算与 Direct Surface 帧流
-    ├── vision/                                # OpenCV 多尺度模板匹配、自动抠图与视觉示教录制
-    ├── ocr/OcrEngine.kt                       # ML Kit 离线中文文字识别
-    ├── rules/                                 # 应用配置、规则合集、动作链与断点进度持久化
-    ├── analyze/Analyzer.kt                    # 按需调度 OpenCV / OCR 的单帧分析器
-    ├── automation/                            # 状态机执行引擎、策略调度、运行日志与通知提醒
-    ├── settings/                              # 运行参数、界面风格与兼容存储层
-    └── ui/                                    # Jetpack Compose 界面、悬浮小窗与框选裁剪器
-```
-
-更多架构细节请参阅 [架构说明文档](docs/ARCHITECTURE.md)。
+| 能力 | 说明 |
+|---|---|
+| 🖥️ **后台隐身虚拟副屏** | 通过 Shizuku 创建 16:9 横屏虚拟副屏与 Direct Surface 抓帧，**主屏照常刷视频聊天**，游戏在后台静默运行，结束自动清理进程。 |
+| 🧩 **分阶段合集隔离** | 每个「规则合集」作为独立执行沙盒，进入本阶段后**只匹配当前合集内的规则**，彻底杜绝跨界面置信度误判。 |
+| 🔗 **前台选项真联动** | 首页勾选制造台（技术中心 / 工作台 / 制药台 / 防具台）、选「仅收菜」或指定续造弹药方案、开启「缺材料提醒」，执行时严格按选择走对应合集与分支。 |
+| 🎯 **模板滑动 + 3 档力度** | 支持 OpenCV 模板图与文字双模自动滑动查找（轻柔微移 / 标准翻屏 / 大幅快翻），带框内安全点击子区、位置记忆与画面无变化到底检测。 |
+| ⏱️ **倒计时识别定时闭环** | 支持「仅读倒计时不点击」步骤，巡检后自动取最短剩余时间 + 缓冲预约系统精确闹钟；若因锁屏漏跑，解锁桌面后自动弹出 5 秒可取消补跑。 |
+| 📸 **未知位置报错留图** | 必经步骤超时未命中时，自动保存现场截图（环形保留最近 20 张）并在日志页直接点开查看大图，精准定位卡点与最高候选置信度。 |
+| 🎨 **双风格 + 7 种主题色** | 支持 Material You / 澎湃极简风、深浅色模式及 7 种自选主题色，支持运行时自动静音游戏媒体音。 |
 
 ---
 
-## 🚀 快速上手与构建
+## 🚀 快速上手
 
-### 📱 运行环境要求
-- Android 8.0 及以上（`minSdk 26`，`targetSdk 36`）
-- 手机已安装并启动 [Shizuku](https://shizuku.rikka.app/)（无线调试 / USB 调试 / Root 均可）
+1. **准备环境**：Android 8.0+ 手机，安装并启动 [Shizuku](https://shizuku.rikka.app/)（无线调试 / USB 调试 / Root 均可）。
+2. **开启后台权限**：按引导开启 **悬浮窗权限**、**忽略电池优化**、**精确闹钟**；如需定时挂机，请在系统设置开启 **「后台弹出界面」「自启动」** 并在最近任务界面给小替 **加锁 🔒**。
+3. **录制与绑定规则**：在「设置 → 开发者选项 → 规则步骤编辑器」中使用悬浮小窗录制或框选模板图，长按合集即可绑定到对应制造台与道具方案。
+4. **一键启动 / 定时**：回到首页勾选要巡检的制造台与续造道具，点击 **开始运行** 或开启定时循环。
 
-### 🛠️ 本地编译构建
-需要 **JDK 17 或 JDK 21** 与 Android SDK：
+---
+
+## 🛠️ 本地编译构建
+
+需要 **JDK 17 / 21** 与 Android SDK：
 
 ```bash
 git clone https://github.com/yuctrlv/XiaoTI.git
 cd XiaoTI
-./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
 ```
-
-Windows PowerShell：
-
-```powershell
-.\gradlew.bat :app:assembleDebug
-adb install -r app\build\outputs\apk\debug\app-debug.apk
-```
-
-详细编译排错说明请参阅 [构建指南](docs/BUILD.md)。
 
 ---
 
-## 🛡️ 隐私与合规声明
+## 🛡️ 隐私与免责声明
 
-- 🔒 本项目 **100% 本地离线运行**，无后端服务器、无埋点统计、不上传任何屏幕画面或规则数据。
-- ⚠️ 本项目仅面向个人学习、无障碍辅助及通用日常自动化研究，请严格遵守相关法律法规及目标软件的服务条款，切勿用于任何违规用途。
+- 🔒 **100% 本地离线运行**：无后端服务器、无埋点统计、不修改游戏内存与封包、不上传任何截图。
+- ⚠️ **合规风险提示**：游戏厂商仍可能将自动化模拟点击行为判定为违规，存在封号风险，请斟酌使用，后果自负。
 
 ---
 

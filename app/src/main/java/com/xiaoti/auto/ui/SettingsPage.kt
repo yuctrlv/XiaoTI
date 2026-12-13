@@ -1,7 +1,5 @@
 package com.xiaoti.auto.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -9,6 +7,8 @@ import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -64,9 +65,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xiaoti.auto.R
 import com.xiaoti.auto.automation.AutomationRunner
+import com.xiaoti.auto.automation.HarvestScheduler
 import com.xiaoti.auto.rules.AppProfile
-import com.xiaoti.auto.rules.AppStore
 import com.xiaoti.auto.rules.ProgressStore
+import com.xiaoti.auto.rules.SingleAppPack
 import com.xiaoti.auto.settings.AppSettings
 import com.xiaoti.auto.shizuku.ShizukuGate
 import com.xiaoti.auto.virtual.VirtualDisplayConfig
@@ -100,16 +102,48 @@ fun SettingsPage(
     settings: AppSettings.Snapshot,
     onSettingsChange: (AppSettings.Snapshot) -> Unit,
     shizuku: ShizukuGate.Status = ShizukuGate.Status(),
-    apps: List<AppProfile> = emptyList(),
-    onImportApps: (List<AppProfile>) -> Unit = {},
+    profile: AppProfile? = null,
+    onOpenOnboarding: () -> Unit = {},
+    onOpenDisclaimer: () -> Unit = {},
+    onProfileUpdated: (AppProfile) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var page by remember { mutableStateOf(SPage.ROOT) }
     var toast by remember { mutableStateOf("") }
-    var importing by remember { mutableStateOf(false) }
-    var pendingImportApps by remember { mutableStateOf<List<AppProfile>?>(null) }
     var confirmResetProgress by remember { mutableStateOf(false) }
+    var confirmRestoreBuiltin by remember { mutableStateOf(false) }
     var display by remember { mutableStateOf(VirtualDisplayConfig.load(context)) }
+
+    val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val p = profile
+        if (uri == null || p == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { SingleAppPack.exportToUri(context, p, uri) }
+            res.onSuccess { count ->
+                toast = "已导出带图规则包（共 ${p.stepTotal} 步 / $count 张模板图）"
+                Toast.makeText(context, toast, Toast.LENGTH_LONG).show()
+            }.onFailure { e ->
+                toast = "导出失败：${e.message}"
+                Toast.makeText(context, toast, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val importZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { SingleAppPack.importFromUri(context, uri) }
+            res.onSuccess { imp ->
+                onProfileUpdated(imp.profile)
+                toast = "已导入「${imp.profile.title}」（共 ${imp.profile.stepTotal} 步 / ${imp.imageCount} 张模板图）"
+                Toast.makeText(context, toast, Toast.LENGTH_LONG).show()
+            }.onFailure { e ->
+                toast = "导入失败：${e.message}"
+                Toast.makeText(context, toast, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     BackHandler(enabled = page != SPage.ROOT) { page = SPage.ROOT }
 
@@ -132,18 +166,16 @@ fun SettingsPage(
                         shizuku = shizuku,
                         context = context,
                         display = display,
-                        apps = apps,
+                        profile = profile,
                         toast = toast,
                         onGo = { page = it },
-                        onImport = { importing = true },
-                        onExport = {
-                            copyToClipboard(context, AppStore.exportJson(apps))
-                            Toast.makeText(
-                                context,
-                                "已复制 ${apps.size} 个应用 / ${apps.sumOf { it.stepTotal }} 条步骤到剪贴板",
-                                Toast.LENGTH_LONG,
-                            ).show()
+                        onOpenOnboarding = onOpenOnboarding,
+                        onOpenDisclaimer = onOpenDisclaimer,
+                        onImportZip = { importZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                        onExportZip = {
+                            if (profile != null) exportZipLauncher.launch("XiaoTi_三角洲行动.zip")
                         },
+                        onRestoreBuiltin = { confirmRestoreBuiltin = true },
                         onClearProgress = { confirmResetProgress = true },
                     )
 
@@ -180,49 +212,36 @@ fun SettingsPage(
         }
     }
 
-    if (importing) {
-        ImportRulesDialog(
-            existingApps = apps,
-            onDismiss = { importing = false },
-            onProceed = { parsed ->
-                importing = false
-                val conflicts = parsed.filter { imp -> apps.any { it.packageName == imp.packageName } }
-                if (conflicts.isNotEmpty()) {
-                    pendingImportApps = parsed
-                } else {
-                    onImportApps(parsed)
-                    toast = "已导入 ${parsed.size} 个应用的规则"
+    if (confirmRestoreBuiltin) {
+        LspConfirmDialog(
+            title = "恢复内置默认规则？",
+            message = "将用小替内置的《三角洲行动》默认规则与模板图覆盖当前本地规则（如需保留当前修改，请先点上方「导出规则包」备份）。",
+            confirmText = "确认恢复",
+            onConfirm = {
+                confirmRestoreBuiltin = false
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) { SingleAppPack.importFromAssets(context) }
+                    res.onSuccess { imp ->
+                        onProfileUpdated(imp.profile)
+                        toast = "已恢复内置默认规则（${imp.profile.stepTotal} 步 / ${imp.imageCount} 张模板图）"
+                    }.onFailure { e ->
+                        toast = "恢复失败：${e.message}"
+                    }
                 }
             },
-        )
-    }
-
-    pendingImportApps?.let { parsed ->
-        val conflictNames = parsed
-            .filter { imp -> apps.any { it.packageName == imp.packageName } }
-            .joinToString("、") { it.title }
-        LspConfirmDialog(
-            title = "确认覆盖已有规则？",
-            message = "以下应用已存在配置，导入将整份覆盖它们的步骤（其他应用不受影响）：\n$conflictNames",
-            confirmText = "确认覆盖并导入",
-            onConfirm = {
-                pendingImportApps = null
-                onImportApps(parsed)
-                toast = "已导入并更新 ${parsed.size} 个应用的规则"
-            },
-            onDismiss = { pendingImportApps = null },
+            onDismiss = { confirmRestoreBuiltin = false },
         )
     }
 
     if (confirmResetProgress) {
         LspConfirmDialog(
-            title = "重置所有执行进度？",
-            message = "会清掉所有应用的「上次跑到第几步」断点记录，下次从第 1 步重新开始。步骤规则本身不会被删除。",
+            title = "重置执行进度？",
+            message = "会清掉「上次跑到第几步」断点记录与滚动页码记忆，下次从第 1 步重新开始。步骤规则本身不会被删除。",
             confirmText = "确认重置",
             onConfirm = {
                 confirmResetProgress = false
-                apps.forEach { ProgressStore.clear(context, it.packageName) }
-                toast = "已重置全部执行进度"
+                profile?.let { ProgressStore.clear(context, it.packageName) }
+                toast = "已重置执行进度"
             },
             onDismiss = { confirmResetProgress = false },
         )
@@ -236,11 +255,14 @@ private fun RootSettings(
     shizuku: ShizukuGate.Status,
     context: Context,
     display: VirtualDisplayConfig,
-    apps: List<AppProfile>,
+    profile: AppProfile?,
     toast: String,
     onGo: (SPage) -> Unit,
-    onImport: () -> Unit,
-    onExport: () -> Unit,
+    onOpenOnboarding: () -> Unit,
+    onOpenDisclaimer: () -> Unit,
+    onImportZip: () -> Unit,
+    onExportZip: () -> Unit,
+    onRestoreBuiltin: () -> Unit,
     onClearProgress: () -> Unit,
 ) {
     val c = LspTheme.colors
@@ -320,6 +342,92 @@ private fun RootSettings(
                 }
             }
         }
+        LspDivider(indentStart = 16.dp)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            AccentColorPickerRow(
+                selected = settings.accentColor,
+                onSelect = { onSettingsChange(settings.copy(accentColor = it)) },
+            )
+        }
+    }
+
+    // ── 分组 1.5：定时自动收菜（本地副屏自启）──
+    LspSectionHeader("定时自动收菜")
+    LspGroupCard {
+        LspSwitchRow(
+            title = "启用定时循环收菜",
+            summary = if (settings.scheduleEnabled) {
+                "下次预计执行：${HarvestScheduler.formatTriggerTime(settings.scheduleNextTriggerMs)}"
+            } else {
+                "到点自动在副屏拉起游戏收菜，完成后自动预约下一轮"
+            },
+            icon = Icons.Filled.Notifications,
+            checked = settings.scheduleEnabled,
+            onCheckedChange = { enable ->
+                if (enable) {
+                    val nextMs = HarvestScheduler.scheduleNext(context, settings.copy(scheduleEnabled = true))
+                    onSettingsChange(settings.copy(scheduleEnabled = true, scheduleNextTriggerMs = nextMs))
+                    Toast.makeText(
+                        context,
+                        "已开启定时收菜，下次：${HarvestScheduler.formatTriggerTime(nextMs)}。请确保系统设置已开「后台弹出界面」「自启动」并在多任务加锁！",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    HarvestScheduler.cancel(context, settings)
+                    onSettingsChange(settings.copy(scheduleEnabled = false, scheduleNextTriggerMs = 0L))
+                }
+            },
+        )
+        LspDivider(indentStart = 16.dp)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("收菜间隔", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.onSurface)
+                LspBadge("每 ${settings.scheduleIntervalHours} 小时")
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(2, 4, 6, 8, 12).forEach { h ->
+                    LspChip(
+                        text = "${h}h",
+                        selected = settings.scheduleIntervalHours == h,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val updated = settings.copy(scheduleIntervalHours = h)
+                            if (updated.scheduleEnabled) {
+                                val nextMs = HarvestScheduler.scheduleNext(context, updated)
+                                onSettingsChange(updated.copy(scheduleNextTriggerMs = nextMs))
+                            } else {
+                                onSettingsChange(updated)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        LspDivider(indentStart = 64.dp)
+        LspSwitchRow(
+            title = "夜间免打扰（01:00 - 08:00）",
+            summary = "若下一次收菜落在凌晨时段，自动顺延到早上 08:00 再执行",
+            icon = Icons.Filled.Lock,
+            checked = settings.quietHoursEnabled,
+            onCheckedChange = { on ->
+                val updated = settings.copy(quietHoursEnabled = on)
+                if (updated.scheduleEnabled) {
+                    val nextMs = HarvestScheduler.scheduleNext(context, updated)
+                    onSettingsChange(updated.copy(scheduleNextTriggerMs = nextMs))
+                } else {
+                    onSettingsChange(updated)
+                }
+            },
+        )
     }
 
     // ── 分组 2：运行与虚拟副屏 ──
@@ -362,6 +470,24 @@ private fun RootSettings(
             onClick = { if (canOverlay) onGo(SPage.PERM) else openOverlaySetting(context) },
         )
         LspDivider(indentStart = 64.dp)
+        LspPreferenceRow(
+            title = "启动悬浮窗",
+            summary = "关闭悬浮窗后可随时点此重新拉起悬浮球与小窗",
+            icon = Icons.Filled.PlayArrow,
+            badge = "打开",
+            badgeColor = c.primaryContainer,
+            badgeTextColor = c.onPrimaryContainer,
+            onClick = {
+                if (canOverlay) {
+                    OverlayPanel.show(context, startExpanded = true)
+                    Toast.makeText(context, "已启动悬浮窗", Toast.LENGTH_SHORT).show()
+                } else {
+                    openOverlaySetting(context)
+                    Toast.makeText(context, "请先授予悬浮窗权限", Toast.LENGTH_LONG).show()
+                }
+            },
+        )
+        LspDivider(indentStart = 64.dp)
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -400,14 +526,6 @@ private fun RootSettings(
             checked = settings.autoOpenPreview,
             onCheckedChange = { onSettingsChange(settings.copy(autoOpenPreview = it)) },
         )
-        LspDivider(indentStart = 64.dp)
-        LspSwitchRow(
-            title = "悬浮球默认截取当前主屏",
-            summary = if (settings.cropMainScreen) "打开任意软件即可直接框选当前画面" else "默认截取后台虚拟副屏画面",
-            icon = Icons.Filled.Edit,
-            checked = settings.cropMainScreen,
-            onCheckedChange = { onSettingsChange(settings.copy(cropMainScreen = it)) },
-        )
     }
 
     // ── 分组 4：数据与备份（删除日志已收拢至「日志」页并强校验二次确认）──
@@ -421,61 +539,55 @@ private fun RootSettings(
             onCheckedChange = { onSettingsChange(settings.copy(runLog = it)) },
         )
         LspDivider(indentStart = 64.dp)
+        val stepTotal = profile?.stepTotal ?: 0
         LspPreferenceRow(
-            title = "导出规则备份",
-            summary = if (apps.isEmpty()) "暂无可导出的规则" else "复制全部规则 JSON 到剪贴板",
+            title = "导出规则包（.zip）",
+            summary = if (stepTotal == 0) "暂无可导出的规则" else "打包导出全部步骤 JSON 与模板图片，支持跨设备恢复",
             icon = Icons.Filled.Share,
-            badge = if (apps.isEmpty()) null else "${apps.size} 个应用",
-            enabled = apps.isNotEmpty(),
-            onClick = onExport,
+            badge = if (stepTotal == 0) null else "$stepTotal 步",
+            enabled = stepTotal > 0,
+            onClick = onExportZip,
         )
         LspDivider(indentStart = 64.dp)
         LspPreferenceRow(
-            title = "导入规则备份",
-            summary = "粘贴 JSON 恢复或合并（同包名覆盖前会二次确认）",
+            title = "导入规则包（.zip）",
+            summary = "从手机文件选择 .zip 规则包恢复步骤与模板图",
             icon = Icons.Filled.Star,
-            onClick = onImport,
+            onClick = onImportZip,
         )
         LspDivider(indentStart = 64.dp)
         LspPreferenceRow(
-            title = "重置所有执行进度",
-            summary = "仅清除断点进度，不影响规则步骤",
+            title = "恢复内置默认规则",
+            summary = "重新释放小替内置的《三角洲行动》默认规则与模板图",
+            icon = Icons.Filled.Refresh,
+            onClick = onRestoreBuiltin,
+        )
+        LspDivider(indentStart = 64.dp)
+        LspPreferenceRow(
+            title = "重置执行进度",
+            summary = "仅清除断点进度与滚动位置记忆，不影响收菜配置",
             icon = Icons.Filled.Refresh,
             onClick = onClearProgress,
         )
     }
 
-    // ── 分组 5：开发者选项（默认关闭，开启后在「步骤」与规则编辑器中解锁调试工具）──
-    LspSectionHeader("开发者选项")
+    // ── 分组 5：引导与关于 ──
+    LspSectionHeader("引导与关于")
     LspGroupCard {
-        LspSwitchRow(
-            title = "调试模式",
-            summary = "开启后在「步骤」与步骤编辑器中显示即时验证（含点击测试）、进度同步与已保存的测试记录",
-            icon = Icons.Filled.Build,
-            checked = settings.debugMode,
-            onCheckedChange = { onSettingsChange(settings.copy(debugMode = it)) },
+        LspPreferenceRow(
+            title = "重新查看新手引导",
+            summary = "Shizuku / 悬浮窗 / 电池白名单 / 精确闹钟与主题色设置",
+            icon = Icons.Filled.PlayArrow,
+            onClick = onOpenOnboarding,
         )
-        AnimatedVisibility(
-            visible = settings.debugMode,
-            enter = expandVertically(tween(220)) + fadeIn(tween(180)),
-            exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                LspDivider(indentStart = 16.dp)
-                Text(
-                    "已解锁规则内调试能力：进入「步骤」页可查看已保存的测试记录与全步骤打分；编辑任意步骤可切换「仅识别测试 / 识别并点击」并自动同步执行进度。",
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    color = c.primary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                )
-            }
-        }
-    }
-
-    // ── 分组 6：系统与关于 ──
-    LspSectionHeader("关于")
-    LspGroupCard {
+        LspDivider(indentStart = 64.dp)
+        LspPreferenceRow(
+            title = "封号风险与免责声明",
+            summary = "查看本地视觉自动化原理与风险提示",
+            icon = Icons.Filled.Info,
+            onClick = onOpenDisclaimer,
+        )
+        LspDivider(indentStart = 64.dp)
         LspPreferenceRow(
             title = "Shizuku 与权限状态",
             summary = if (shizuku.hasShellPower) "已授权 uid=${shizuku.uid}" else "点击检查权限配置",
@@ -571,6 +683,43 @@ private fun RunSettingsSubPage(
                 }
             }
         }
+        LspDivider(indentStart = 16.dp)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("拟人化点击（防机械节奏）", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.onSurface)
+                LspBadge(settings.humanizeLevel.label)
+            }
+            Text(
+                settings.humanizeLevel.desc,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = c.onSurfaceVariant,
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppSettings.HumanizeLevel.entries.forEach { lv ->
+                    LspChip(
+                        text = lv.label,
+                        selected = settings.humanizeLevel == lv,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSettingsChange(settings.copy(humanizeLevel = lv)) },
+                    )
+                }
+            }
+        }
+        LspDivider(indentStart = 16.dp)
+        LspSwitchRow(
+            title = "运行期间自动静音游戏媒体音",
+            summary = "后台挂机时静音媒体音量，结束后自动恢复原音量",
+            checked = settings.muteDuringRun,
+            onCheckedChange = { onSettingsChange(settings.copy(muteDuringRun = it)) },
+        )
     }
 }
 
@@ -761,19 +910,39 @@ private fun AboutSettingsSubPage(context: Context) {
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(56.dp)
-                    .clip(RoundedCornerShape(14.dp)),
+                    .clip(CircleShape),
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("小替（XiaoTi Auto）", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
                 Text("${appVersion(context)} · 纯本地离线自动化工具", fontSize = 12.sp, color = c.onSurfaceVariant)
             }
-            Image(
-                painter = painterResource(R.drawable.link_ssb4),
-                contentDescription = "林克徽章",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.size(36.dp),
-            )
         }
+    }
+    LspSectionHeader("开源项目")
+    LspGroupCard {
+        LspPreferenceRow(
+            title = "GitHub 项目主页",
+            summary = "https://github.com/yuctrlv/XiaoTI",
+            icon = Icons.Filled.Share,
+            onClick = {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/yuctrlv/XiaoTI")))
+                }
+            },
+        )
+        LspDivider(indentStart = 64.dp)
+        LspPreferenceRow(
+            title = "查看更新（Releases）",
+            summary = "下载最新稳定版 APK 与更新日志",
+            icon = Icons.Filled.Refresh,
+            onClick = {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/yuctrlv/XiaoTI/releases")))
+                }
+            },
+        )
+        LspDivider(indentStart = 64.dp)
+        LspInfoRow("开源协议", "MIT License")
     }
     LspSectionHeader("应用信息")
     LspGroupCard {
@@ -784,7 +953,7 @@ private fun AboutSettingsSubPage(context: Context) {
         LspInfoRow("设备信息", "${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE}")
     }
     Text(
-        "纯本地离线自动化工具：不联网、不收集用户数据、不保存任何账号信息。\n请仅用于个人设备研究与合法场景，遵守目标软件用户协议。",
+        "本地视觉自动化工具：仅在刷新特勤处利润推荐时请求 moligod.com，不收集或上传任何个人账号与设备信息。\n请仅用于个人设备研究与合法场景，遵守目标软件用户协议。",
         fontSize = 12.sp,
         lineHeight = 18.sp,
         color = c.onSurfaceVariant,
@@ -873,84 +1042,6 @@ private fun CustomDisplayDialog(
     }
 }
 
-@Composable
-private fun ImportRulesDialog(
-    existingApps: List<AppProfile>,
-    onDismiss: () -> Unit,
-    onProceed: (List<AppProfile>) -> Unit,
-) {
-    val context = LocalContext.current
-    val c = LspTheme.colors
-    var text by remember { mutableStateOf("") }
-    var tip by remember { mutableStateOf("") }
-    val detected = remember(text) {
-        if (text.isBlank()) emptyList() else AppStore.importJson(text)
-    }
-    val stepCount = detected.sumOf { it.stepTotal }
-    val conflicts = remember(detected, existingApps) {
-        detected.filter { imp -> existingApps.any { it.packageName == imp.packageName } }
-    }
-
-    LspDialog(onDismissRequest = onDismiss) {
-        Text("导入规则备份", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
-        LspTextField(
-            value = text,
-            onValueChange = { text = it; tip = "" },
-            label = "规则 JSON",
-            placeholder = "[{\"packageName\": ...}]",
-            singleLine = false,
-            minLines = 4,
-            monospace = true,
-        )
-        LspButton(
-            text = "从剪贴板粘贴",
-            kind = LspButtonKind.OUTLINED,
-            height = 38.dp,
-            fontSize = 13,
-            modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                val clip = readClipboard(context)
-                if (clip.isNullOrBlank()) {
-                    tip = "剪贴板为空，请先复制导出的规则 JSON"
-                } else {
-                    text = clip
-                    tip = "已粘贴，请确认下方解析结果"
-                }
-            },
-        )
-        Text(
-            text = when {
-                text.isBlank() -> "支持导出的 JSON 数组、单个 App 对象或 {\"apps\":[...]}。"
-                detected.isEmpty() -> "无法识别这段 JSON，请检查是否粘贴完整。"
-                conflicts.isNotEmpty() ->
-                    "解析出 ${detected.size} 个应用（共 $stepCount 步），其中 ${conflicts.size} 个应用（${conflicts.joinToString("、") { it.title }}）已存在，下一步将弹出覆盖确认。"
-                else -> "解析出 ${detected.size} 个新应用（共 $stepCount 步），不会覆盖现有配置。"
-            },
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
-            color = when {
-                text.isBlank() -> c.onSurfaceVariant
-                detected.isEmpty() -> c.error
-                conflicts.isNotEmpty() -> c.warning
-                else -> c.primary
-            },
-        )
-        if (tip.isNotBlank()) {
-            Text(tip, fontSize = 11.sp, color = c.onSurfaceVariant)
-        }
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            LspButton("取消", kind = LspButtonKind.OUTLINED, modifier = Modifier.weight(1f), onClick = onDismiss)
-            LspButton(
-                text = if (conflicts.isNotEmpty()) "下一步" else "导入",
-                enabled = detected.isNotEmpty(),
-                kind = LspButtonKind.PRIMARY,
-                modifier = Modifier.weight(1f),
-                onClick = { onProceed(detected) },
-            )
-        }
-    }
-}
-
 private fun appVersion(context: Context): String = runCatching {
     "v${context.packageManager.getPackageInfo(context.packageName, 0).versionName}"
 }.getOrDefault("v?")
@@ -970,17 +1061,4 @@ private fun openShizukuApp(context: Context) {
             context.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
     }
-}
-
-private fun copyToClipboard(context: Context, text: String) {
-    if (text.isBlank()) return
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("dfm-apps", text))
-}
-
-private fun readClipboard(context: Context): String? {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    val clip = cm.primaryClip ?: return null
-    if (clip.itemCount == 0) return null
-    return runCatching { clip.getItemAt(0).coerceToText(context)?.toString() }.getOrNull()
 }

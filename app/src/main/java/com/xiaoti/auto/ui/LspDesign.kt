@@ -12,15 +12,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,15 +57,18 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -161,11 +168,113 @@ object LspTheme {
         @Composable get() = LocalLspColors.current
 }
 
+private data class AccentPalette(
+    val primary: Color,
+    val onPrimary: Color,
+    val primaryContainer: Color,
+    val onPrimaryContainer: Color,
+    val navIndicator: Color,
+)
+
+private fun accentPaletteFor(
+    accent: AppSettings.AccentColor,
+    dark: Boolean,
+    m3: androidx.compose.material3.ColorScheme,
+): AccentPalette = when (accent) {
+    AppSettings.AccentColor.SYSTEM_WALLPAPER -> AccentPalette(
+        primary = m3.primary,
+        onPrimary = m3.onPrimary,
+        primaryContainer = m3.primaryContainer,
+        onPrimaryContainer = m3.onPrimaryContainer,
+        navIndicator = m3.primaryContainer,
+    )
+    AppSettings.AccentColor.TACTICAL_GREEN -> if (dark) AccentPalette(
+        primary = Color(0xFF34C759),
+        onPrimary = Color(0xFF003819),
+        primaryContainer = Color(0xFF143524),
+        onPrimaryContainer = Color(0xFF6EE7B7),
+        navIndicator = Color(0xFF163826),
+    ) else AccentPalette(
+        primary = Color(0xFF0D8A4E),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFE4F7ED),
+        onPrimaryContainer = Color(0xFF0A663A),
+        navIndicator = Color(0xFFE2F6EC),
+    )
+    AppSettings.AccentColor.OCEAN_BLUE -> if (dark) AccentPalette(
+        primary = Color(0xFF4FA3FF),
+        onPrimary = Color(0xFF002D5A),
+        primaryContainer = Color(0xFF132D4A),
+        onPrimaryContainer = Color(0xFFB5D8FF),
+        navIndicator = Color(0xFF163556),
+    ) else AccentPalette(
+        primary = Color(0xFF1565C0),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFE3F1FF),
+        onPrimaryContainer = Color(0xFF0D47A1),
+        navIndicator = Color(0xFFDBEBFD),
+    )
+    AppSettings.AccentColor.HACHIWARE_BLUE -> if (dark) AccentPalette(
+        primary = Color(0xFF7EB6E6),
+        onPrimary = Color(0xFF082D49),
+        primaryContainer = Color(0xFF1A3347),
+        onPrimaryContainer = Color(0xFFCDE6FA),
+        navIndicator = Color(0xFF1E3B52),
+    ) else AccentPalette(
+        primary = Color(0xFF3A7CB8),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFE6F2FC),
+        onPrimaryContainer = Color(0xFF21527D),
+        navIndicator = Color(0xFFDCECF9),
+    )
+    AppSettings.AccentColor.AMBER -> if (dark) AccentPalette(
+        primary = Color(0xFFFFB020),
+        onPrimary = Color(0xFF422700),
+        primaryContainer = Color(0xFF3D2A0D),
+        onPrimaryContainer = Color(0xFFFFDEA6),
+        navIndicator = Color(0xFF443010),
+    ) else AccentPalette(
+        primary = Color(0xFFB26A00),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFFFF2DB),
+        onPrimaryContainer = Color(0xFF7A4700),
+        navIndicator = Color(0xFFFFEBC9),
+    )
+    AppSettings.AccentColor.SAKURA_PINK -> if (dark) AccentPalette(
+        primary = Color(0xFFFF7EB3),
+        onPrimary = Color(0xFF4D0026),
+        primaryContainer = Color(0xFF42182B),
+        onPrimaryContainer = Color(0xFFFFCFE2),
+        navIndicator = Color(0xFF4A1D32),
+    ) else AccentPalette(
+        primary = Color(0xFFC2185B),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFFCE4EC),
+        onPrimaryContainer = Color(0xFF880E4F),
+        navIndicator = Color(0xFFF8D6E3),
+    )
+    AppSettings.AccentColor.GRAPE_PURPLE -> if (dark) AccentPalette(
+        primary = Color(0xFFB69CFF),
+        onPrimary = Color(0xFF281061),
+        primaryContainer = Color(0xFF2D204C),
+        onPrimaryContainer = Color(0xFFE2D7FF),
+        navIndicator = Color(0xFF342657),
+    ) else AccentPalette(
+        primary = Color(0xFF6A3FD1),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFEDE7FF),
+        onPrimaryContainer = Color(0xFF45239B),
+        navIndicator = Color(0xFFE5DCFF),
+    )
+}
+
 private fun buildLspColors(
     style: AppSettings.UiStyle,
     dark: Boolean,
     m3: androidx.compose.material3.ColorScheme,
+    accent: AppSettings.AccentColor = AppSettings.AccentColor.TACTICAL_GREEN,
 ): LspColors {
+    val ap = accentPaletteFor(accent, dark, m3)
     return when (style) {
         AppSettings.UiStyle.MATERIAL_YOU -> LspColors(
             style = style,
@@ -178,10 +287,10 @@ private fun buildLspColors(
             divider = if (dark) Color(0xFF2A312D) else Color(0xFFE6EBE8),
             onSurface = m3.onSurface,
             onSurfaceVariant = m3.onSurfaceVariant,
-            primary = m3.primary,
-            onPrimary = m3.onPrimary,
-            primaryContainer = m3.primaryContainer,
-            onPrimaryContainer = m3.onPrimaryContainer,
+            primary = ap.primary,
+            onPrimary = ap.onPrimary,
+            primaryContainer = ap.primaryContainer,
+            onPrimaryContainer = ap.onPrimaryContainer,
             secondaryContainer = m3.secondaryContainer,
             onSecondaryContainer = m3.onSecondaryContainer,
             error = m3.error,
@@ -191,7 +300,7 @@ private fun buildLspColors(
             warningContainer = if (dark) Color(0xFF362A14) else Color(0xFFFEF3C7),
             onWarningContainer = if (dark) Color(0xFFFDE68A) else Color(0xFF78350F),
             cardRadius = 16.dp,
-            navIndicator = m3.primaryContainer,
+            navIndicator = ap.navIndicator,
         )
 
         AppSettings.UiStyle.HYPEROS -> LspColors(
@@ -205,10 +314,10 @@ private fun buildLspColors(
             divider = if (dark) Color(0xFF2C2C2E) else Color(0xFFECEEF0),
             onSurface = if (dark) Color(0xFFF2F2F7) else Color(0xFF111111),
             onSurfaceVariant = if (dark) Color(0xFF8E8E93) else Color(0xFF6E7177),
-            primary = if (dark) Color(0xFF34C759) else Color(0xFF0D8A4E),
-            onPrimary = Color.White,
-            primaryContainer = if (dark) Color(0xFF143524) else Color(0xFFE4F7ED),
-            onPrimaryContainer = if (dark) Color(0xFF6EE7B7) else Color(0xFF0A663A),
+            primary = ap.primary,
+            onPrimary = ap.onPrimary,
+            primaryContainer = ap.primaryContainer,
+            onPrimaryContainer = ap.onPrimaryContainer,
             secondaryContainer = if (dark) Color(0xFF262629) else Color(0xFFEDEFF2),
             onSecondaryContainer = if (dark) Color(0xFFE5E5EA) else Color(0xFF2C2E33),
             error = if (dark) Color(0xFFFF6961) else Color(0xFFD93025),
@@ -218,7 +327,7 @@ private fun buildLspColors(
             warningContainer = if (dark) Color(0xFF332612) else Color(0xFFFEF3C7),
             onWarningContainer = if (dark) Color(0xFFFDE68A) else Color(0xFF78350F),
             cardRadius = 18.dp,
-            navIndicator = if (dark) Color(0xFF163826) else Color(0xFFE2F6EC),
+            navIndicator = ap.navIndicator,
         )
     }
 }
@@ -227,6 +336,7 @@ private fun buildLspColors(
 fun LspThemeProvider(
     style: AppSettings.UiStyle = AppSettings.UiStyle.MATERIAL_YOU,
     themeMode: AppSettings.ThemeMode = AppSettings.ThemeMode.SYSTEM,
+    accentColor: AppSettings.AccentColor = AppSettings.AccentColor.TACTICAL_GREEN,
     content: @Composable () -> Unit,
 ) {
     val dark = when (themeMode) {
@@ -236,22 +346,72 @@ fun LspThemeProvider(
     }
     val context = LocalContext.current
     val m3Scheme = when {
-        style == AppSettings.UiStyle.MATERIAL_YOU && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+        accentColor == AppSettings.AccentColor.SYSTEM_WALLPAPER && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         }
         dark -> Md3GreenDark
         else -> Md3GreenLight
     }
-    val lspColors = remember(style, dark, m3Scheme) { buildLspColors(style, dark, m3Scheme) }
-    MaterialTheme(colorScheme = m3Scheme) {
+    val lspColors = remember(style, dark, m3Scheme, accentColor) {
+        buildLspColors(style, dark, m3Scheme, accentColor)
+    }
+    val themedM3 = remember(m3Scheme, lspColors) {
+        m3Scheme.copy(
+            primary = lspColors.primary,
+            onPrimary = lspColors.onPrimary,
+            primaryContainer = lspColors.primaryContainer,
+            onPrimaryContainer = lspColors.onPrimaryContainer,
+        )
+    }
+    MaterialTheme(colorScheme = themedM3) {
         CompositionLocalProvider(LocalLspColors provides lspColors, content = content)
     }
 }
 
 // ---------------------------------------------------------------- 基础卡片与布局容器
 
-/** 纯平卡片：Material You 带极细描边，澎湃极简风纯白无描边；彻底去除假 3D 厚边 */
+/**
+ * 通用弹簧按压回弹修饰符：按下时微缩并带水波纹，松手弹簧回弹，消除生硬跳变。
+ */
 @OptIn(ExperimentalFoundationApi::class)
+fun Modifier.lspPressBounce(
+    enabled: Boolean = true,
+    pressedScale: Float = 0.96f,
+    onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
+): Modifier = composed {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled && onClick != null) pressedScale else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 650f),
+        label = "lspBounceScale",
+    )
+    val clickMod = when {
+        onClick != null && onLongClick != null -> Modifier.combinedClickable(
+            interactionSource = interaction,
+            indication = LocalIndication.current,
+            enabled = enabled,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        )
+        onClick != null -> Modifier.clickable(
+            interactionSource = interaction,
+            indication = LocalIndication.current,
+            enabled = enabled,
+            onClick = onClick,
+        )
+        else -> Modifier
+    }
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .then(clickMod)
+}
+
+/** 纯平卡片：Material You 带极细描边，澎湃极简风纯白无描边；彻底去除假 3D 厚边 */
 @Composable
 fun LspCard(
     modifier: Modifier = Modifier,
@@ -263,12 +423,6 @@ fun LspCard(
 ) {
     val c = LspTheme.colors
     val shape = RoundedCornerShape(c.cardRadius)
-    val clickMod = when {
-        onClick != null && onLongClick != null ->
-            Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
-        onClick != null -> Modifier.clickable(onClick = onClick)
-        else -> Modifier
-    }
     val borderMod = if (c.outline != Color.Transparent) {
         Modifier.border(0.8.dp, c.outline, shape)
     } else {
@@ -277,10 +431,10 @@ fun LspCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .lspPressBounce(enabled = true, pressedScale = 0.98f, onClick = onClick, onLongClick = onLongClick)
             .clip(shape)
             .background(containerColor, shape)
             .then(borderMod)
-            .then(clickMod)
             .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content,
@@ -408,7 +562,7 @@ fun LspPreferenceRow(
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled, onClick = onClick)
+            .lspPressBounce(enabled = enabled, pressedScale = 0.985f, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -458,7 +612,7 @@ fun LspSwitchRow(
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .lspPressBounce(enabled = enabled, pressedScale = 0.985f, onClick = { onCheckedChange(!checked) })
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -544,10 +698,10 @@ fun LspButton(
         modifier = modifier
             .height(height)
             .alpha(if (enabled) 1f else 0.42f)
+            .lspPressBounce(enabled = enabled, pressedScale = 0.96f, onClick = onClick)
             .clip(shape)
             .background(bg, shape)
             .then(if (border != Color.Transparent) Modifier.border(0.8.dp, border, shape) else Modifier)
-            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -573,9 +727,9 @@ fun LspBadge(
     val shape = RoundedCornerShape(8.dp)
     Box(
         modifier = modifier
+            .lspPressBounce(enabled = onClick != null, pressedScale = 0.94f, onClick = onClick)
             .clip(shape)
             .background(bg, shape)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 9.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -591,6 +745,7 @@ fun LspChip(
     modifier: Modifier = Modifier,
     subtitle: String = "",
     enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
 ) {
     val c = LspTheme.colors
@@ -613,10 +768,10 @@ fun LspChip(
     Row(
         modifier = modifier
             .alpha(if (enabled) 1f else 0.45f)
+            .lspPressBounce(enabled = enabled, pressedScale = 0.95f, onClick = onClick, onLongClick = onLongClick)
             .clip(shape)
             .background(bg, shape)
             .border(1.dp, border, shape)
-            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -687,6 +842,18 @@ fun LspDialog(
 ) {
     val c = LspTheme.colors
     val shape = RoundedCornerShape(22.dp)
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val dialogScale by animateFloatAsState(
+        targetValue = if (shown) 1f else 0.92f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 550f),
+        label = "dialogScale",
+    )
+    val dialogAlpha by animateFloatAsState(
+        targetValue = if (shown) 1f else 0f,
+        animationSpec = tween(160),
+        label = "dialogAlpha",
+    )
     Dialog(
         onDismissRequest = onDismissRequest,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -694,7 +861,12 @@ fun LspDialog(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 28.dp),
+                .padding(horizontal = 20.dp, vertical = 28.dp)
+                .graphicsLayer {
+                    scaleX = dialogScale
+                    scaleY = dialogScale
+                    alpha = dialogAlpha
+                },
         ) {
             Column(
                 modifier = Modifier
@@ -806,9 +978,20 @@ fun LspBottomBar(
                     label = "navTextTint",
                 )
 
+                val tabPressed by interaction.collectIsPressedAsState()
+                val tabScale by animateFloatAsState(
+                    targetValue = if (tabPressed) 0.92f else 1f,
+                    animationSpec = spring(dampingRatio = 0.65f, stiffness = 650f),
+                    label = "tabBounce",
+                )
+
                 Column(
                     modifier = Modifier
                         .weight(1f)
+                        .graphicsLayer {
+                            scaleX = tabScale
+                            scaleY = tabScale
+                        }
                         .clickable(
                             interactionSource = interaction,
                             indication = null,

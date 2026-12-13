@@ -8,14 +8,17 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 悬浮窗控制面板。要在系统层叠加一个窗口，必须单独申请，用不上也不影响 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 定时自动收菜：精确闹钟与后台执行保活 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Android 11+ 有「软件包可见性」限制：不声明就查不到别的 App。
-         我们要让用户从列表里挑游戏，所以要能看到所有有桌面图标的 App -->
+    <!-- 精简软件包可见性：仅查询《三角洲行动》与 Shizuku，不扫描全机其他应用 -->
     <queries>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
+        <package android:name="com.tencent.tmgp.dfm" />
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <application
@@ -36,13 +39,15 @@
             </intent-filter>
         </activity>
 
-        <!-- 全局 PC 风格框选截模板页面：由悬浮球一键唤起，支持正常打开任何软件直接框选按钮 -->
-        <activity
-            android:name=".ui.CaptureCropActivity"
+        <!-- 定时收菜闹钟广播与后台副屏执行服务 -->
+        <receiver
+            android:name=".automation.HarvestAlarmReceiver"
+            android:exported="false" />
+
+        <service
+            android:name=".automation.HarvestForegroundService"
             android:exported="false"
-            android:excludeFromRecents="true"
-            android:launchMode="singleTop"
-            android:theme="@style/Theme.XiaoTi.Cropper" />
+            android:foregroundServiceType="dataSync" />
 
         <!-- ===== Shizuku 必需 provider（官方要求，缺了收不到 binder）=====
              authorities 必须是 ${applicationId}.shizuku -->

@@ -16,14 +16,78 @@ object AppSettings {
     const val KEY_CROP_MAIN_SCREEN = "crop_main_screen"
     const val KEY_UI_STYLE = "ui_style"
     const val KEY_THEME_MODE = "theme_mode"
+    const val KEY_ACCENT_COLOR = "accent_color"
     const val KEY_AUTO_OPEN_PREVIEW = "auto_open_preview"
     const val KEY_KILL_ON_CLOSE = "kill_on_close"
+    const val KEY_HUMANIZE_LEVEL = "humanize_level"
+    const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v2"
+    const val KEY_ONBOARDING_DONE = "onboarding_done_v2"
+    const val KEY_SCHEDULE_ENABLED = "schedule_enabled"
+    const val KEY_SCHEDULE_INTERVAL_HOURS = "schedule_interval_hours"
+    const val KEY_SCHEDULE_NEXT_MS = "schedule_next_ms"
+    const val KEY_QUIET_ENABLED = "quiet_hours_enabled"
+    const val KEY_QUIET_START = "quiet_start_hour"
+    const val KEY_QUIET_END = "quiet_end_hour"
+    const val KEY_MUTE_DURING_RUN = "mute_during_run"
+    const val KEY_AUTO_BUY_MATERIALS = "auto_buy_materials"
+    const val KEY_DFM_STATIONS = "dfm_stations_json"
+
+    /** 三角洲特勤处单个制造台配置（autoProfit=true 跟随利润第1名；否则按 selectedItem；为空表示只收菜不续造） */
+    data class DfmStationConfig(
+        val id: String,
+        val name: String,
+        val enabled: Boolean = true,
+        val selectedItem: String = "",
+        val items: List<String> = emptyList(),
+        /** true = 自动跟随当前每小时利润最高道具；false = 使用手动指定的 selectedItem */
+        val autoProfit: Boolean = false,
+        /** 制造台等级上限（1 / 2 / 3，用于过滤高阶未解锁配方） */
+        val level: Int = 3,
+        /** 已拉黑/未解锁的道具名列表（自动利润推荐时跳过） */
+        val excludedItems: List<String> = emptyList(),
+        /** 最近拉取或内置兜底的利润 Top 推荐名列表（按每小时利润降序） */
+        val recommendedItems: List<String> = emptyList(),
+        /** 预计制造完成时间戳（毫秒，0 = 未在制造/未知；>0 且已过时提示可领取） */
+        val finishAtMs: Long = 0L,
+    ) {
+        /** 实际生效的首选续造道具（空串 = 仅收菜不续造） */
+        fun effectiveSelectedItem(): String {
+            if (!autoProfit) return selectedItem.trim()
+            val excl = excludedItems.map { it.trim().lowercase() }.toSet()
+            return recommendedItems.firstOrNull { it.isNotBlank() && it.trim().lowercase() !in excl }
+                ?: selectedItem.trim()
+        }
+
+        /** 自动利润模式下的第 2 名备选续造道具（首选滑到底未找到时柔性顺延） */
+        fun effectiveFallbackItem(): String {
+            if (!autoProfit) return ""
+            val primary = effectiveSelectedItem()
+            val excl = excludedItems.map { it.trim().lowercase() }.toSet()
+            return recommendedItems.firstOrNull {
+                it.isNotBlank() &&
+                    !it.equals(primary, ignoreCase = true) &&
+                    it.trim().lowercase() !in excl
+            }.orEmpty()
+        }
+    }
+
+    /** 预留给后续物价比价推荐接入的数据源接口 */
+    interface CraftRecommendationSource {
+        suspend fun recommendItems(stationId: String): List<String>
+    }
+
+    fun defaultDfmStations(): List<DfmStationConfig> = listOf(
+        DfmStationConfig("tech", "技术中心", true, "", emptyList()),
+        DfmStationConfig("workbench", "工作台", true, "", emptyList()),
+        DfmStationConfig("pharmacy", "制药台", true, "", emptyList()),
+        DfmStationConfig("armor", "防具台", true, "", emptyList()),
+    )
 
     /**
      * 界面视觉风格：支持在设置里一键切换两套 LSPosed 风格（零假阴影厚边）。
      */
     enum class UiStyle(val label: String, val desc: String) {
-        MATERIAL_YOU("Material You（MD3）", "LSPosed 经典莫奈动态取色与柔和色调卡片"),
+        MATERIAL_YOU("Material You（MD3）", "LSPosed 经典柔和色调卡片与圆角分层"),
         HYPEROS("澎湃极简风", "纯平无描边分组卡片、深色纯黑 AMOLED 质感"),
     }
 
@@ -31,6 +95,24 @@ object AppSettings {
         SYSTEM("跟随系统"),
         LIGHT("浅色"),
         DARK("深色"),
+    }
+
+    /** 用户自选主题色：只替换主色与高亮容器，背景、警告色与错误色保持高对比度 */
+    enum class AccentColor(val label: String, val previewHex: Long) {
+        TACTICAL_GREEN("战术绿", 0xFF34C759),
+        OCEAN_BLUE("海蓝", 0xFF4FA3FF),
+        HACHIWARE_BLUE("小八蓝", 0xFF7EB6E6),
+        AMBER("琥珀", 0xFFFFB020),
+        SAKURA_PINK("樱粉", 0xFFFF7EB3),
+        GRAPE_PURPLE("葡萄紫", 0xFFB69CFF),
+        SYSTEM_WALLPAPER("跟随壁纸", 0xFF34C759),
+    }
+
+    /** 拟人化防风控强度：随机偏移 + 随机按压时长 + 随机步骤间隔 */
+    enum class HumanizeLevel(val label: String, val desc: String) {
+        OFF("关闭", "点击正中心、固定间隔，仅推荐开发调试使用"),
+        STANDARD("标准", "框内小范围随机偏移、45~110ms 按压与自然停顿"),
+        STRONG("强", "更宽随机偏移与更长随机停顿，模拟真人慢速操作"),
     }
 
     /**
@@ -62,10 +144,34 @@ object AppSettings {
         val uiStyle: UiStyle = UiStyle.MATERIAL_YOU,
         /** 深浅色主题模式 */
         val themeMode: ThemeMode = ThemeMode.SYSTEM,
+        /** 用户自选主题色 */
+        val accentColor: AccentColor = AccentColor.TACTICAL_GREEN,
         /** 展开悬浮窗/启动运行时自动打开副屏实时画面（默认开，方便随时查看与人工接管） */
         val autoOpenPreview: Boolean = true,
         /** 结束副屏时彻底关闭目标应用进程（removeTask + force-stop，防弹回前台或挂后台耗电） */
         val killOnClose: Boolean = true,
+        /** 拟人化点击防风控强度 */
+        val humanizeLevel: HumanizeLevel = HumanizeLevel.STANDARD,
+        /** 首次进入风险告知与免责声明是否已勾选同意 */
+        val disclaimerAccepted: Boolean = false,
+        /** 首次进入新手引导是否已完成 */
+        val onboardingDone: Boolean = false,
+        /** 定时自动收菜总开关 */
+        val scheduleEnabled: Boolean = false,
+        /** 每次任务完成后隔几小时继续收菜（1~24） */
+        val scheduleIntervalHours: Int = 4,
+        /** 下一次预计触发时间戳（毫秒，0 = 未预约） */
+        val scheduleNextTriggerMs: Long = 0L,
+        /** 免打扰时段开关 */
+        val quietHoursEnabled: Boolean = false,
+        val quietStartHour: Int = 1,
+        val quietEndHour: Int = 8,
+        /** 运行期间自动静音游戏媒体音量，结束后恢复 */
+        val muteDuringRun: Boolean = true,
+        /** 材料不足时自动购买补齐（默认关，保护哈夫币） */
+        val autoBuyMaterials: Boolean = false,
+        /** 特勤处 4 个制造台配置 */
+        val dfmStations: List<DfmStationConfig> = defaultDfmStations(),
     )
 
     private fun prefs(context: Context): SharedPreferences =
@@ -86,9 +192,107 @@ object AppSettings {
                 .getOrDefault(UiStyle.MATERIAL_YOU),
             themeMode = runCatching { ThemeMode.valueOf(p.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name)!!) }
                 .getOrDefault(ThemeMode.SYSTEM),
+            accentColor = runCatching { AccentColor.valueOf(p.getString(KEY_ACCENT_COLOR, AccentColor.TACTICAL_GREEN.name)!!) }
+                .getOrDefault(AccentColor.TACTICAL_GREEN),
             autoOpenPreview = p.getBoolean(KEY_AUTO_OPEN_PREVIEW, true),
             killOnClose = p.getBoolean(KEY_KILL_ON_CLOSE, true),
+            humanizeLevel = runCatching { HumanizeLevel.valueOf(p.getString(KEY_HUMANIZE_LEVEL, HumanizeLevel.STANDARD.name)!!) }
+                .getOrDefault(HumanizeLevel.STANDARD),
+            disclaimerAccepted = p.getBoolean(KEY_DISCLAIMER_ACCEPTED, false),
+            onboardingDone = p.getBoolean(KEY_ONBOARDING_DONE, false),
+            scheduleEnabled = p.getBoolean(KEY_SCHEDULE_ENABLED, false),
+            scheduleIntervalHours = p.getInt(KEY_SCHEDULE_INTERVAL_HOURS, 4).coerceIn(1, 24),
+            scheduleNextTriggerMs = p.getLong(KEY_SCHEDULE_NEXT_MS, 0L).coerceAtLeast(0L),
+            quietHoursEnabled = p.getBoolean(KEY_QUIET_ENABLED, false),
+            quietStartHour = p.getInt(KEY_QUIET_START, 1).coerceIn(0, 23),
+            quietEndHour = p.getInt(KEY_QUIET_END, 8).coerceIn(0, 23),
+            muteDuringRun = p.getBoolean(KEY_MUTE_DURING_RUN, true),
+            autoBuyMaterials = p.getBoolean(KEY_AUTO_BUY_MATERIALS, false),
+            dfmStations = parseStations(p.getString(KEY_DFM_STATIONS, null)),
         )
+    }
+
+    private fun parseStations(raw: String?): List<DfmStationConfig> {
+        if (raw.isNullOrBlank()) return defaultDfmStations()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            val list = (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id", "").trim()
+                val name = o.optString("name", "").trim()
+                if (id.isBlank() || name.isBlank()) return@mapNotNull null
+                val itemsArr = o.optJSONArray("items")
+                val items = if (itemsArr != null) {
+                    (0 until itemsArr.length()).mapNotNull { j ->
+                        itemsArr.optString(j, "").trim().takeIf { it.isNotBlank() }
+                    }
+                } else emptyList()
+                val exclArr = o.optJSONArray("excludedItems")
+                val excluded = if (exclArr != null) {
+                    (0 until exclArr.length()).mapNotNull { j ->
+                        exclArr.optString(j, "").trim().takeIf { it.isNotBlank() }
+                    }
+                } else emptyList()
+                val recArr = o.optJSONArray("recommendedItems")
+                val recommended = if (recArr != null) {
+                    (0 until recArr.length()).mapNotNull { j ->
+                        recArr.optString(j, "").trim().takeIf { it.isNotBlank() }
+                    }
+                } else emptyList()
+                val rawSelected = o.optString("selectedItem", "").trim()
+                val fixedSelected = when (rawSelected) {
+                    "灵眼3/7测距狙击瞄准镜" -> "灵眼3/7弹道计算狙击镜"
+                    "SCARH战斗步枪" -> "SCAR-H战斗步枪"
+                    else -> rawSelected
+                }
+                val fixedRecommended = recommended.map {
+                    when (it) {
+                        "灵眼3/7测距狙击瞄准镜" -> "灵眼3/7弹道计算狙击镜"
+                        "SCARH战斗步枪" -> "SCAR-H战斗步枪"
+                        else -> it
+                    }
+                }
+                DfmStationConfig(
+                    id = id,
+                    name = name,
+                    enabled = o.optBoolean("enabled", true),
+                    selectedItem = fixedSelected,
+                    items = items,
+                    autoProfit = o.optBoolean("autoProfit", false),
+                    level = o.optInt("level", 3).coerceIn(1, 3),
+                    excludedItems = excluded,
+                    recommendedItems = fixedRecommended,
+                    finishAtMs = o.optLong("finishAtMs", 0L).coerceAtLeast(0L),
+                )
+            }
+            if (list.isEmpty()) defaultDfmStations() else list
+        }.getOrDefault(defaultDfmStations())
+    }
+
+    private fun encodeStations(list: List<DfmStationConfig>): String {
+        val arr = org.json.JSONArray()
+        list.forEach { st ->
+            val itemsArr = org.json.JSONArray()
+            st.items.forEach { itemsArr.put(it) }
+            val exclArr = org.json.JSONArray()
+            st.excludedItems.forEach { exclArr.put(it) }
+            val recArr = org.json.JSONArray()
+            st.recommendedItems.forEach { recArr.put(it) }
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", st.id)
+                    .put("name", st.name)
+                    .put("enabled", st.enabled)
+                    .put("selectedItem", st.selectedItem)
+                    .put("items", itemsArr)
+                    .put("autoProfit", st.autoProfit)
+                    .put("level", st.level)
+                    .put("excludedItems", exclArr)
+                    .put("recommendedItems", recArr)
+                    .put("finishAtMs", st.finishAtMs),
+            )
+        }
+        return arr.toString()
     }
 
     fun save(context: Context, s: Snapshot) {
@@ -102,8 +306,21 @@ object AppSettings {
             .putBoolean(KEY_CROP_MAIN_SCREEN, s.cropMainScreen)
             .putString(KEY_UI_STYLE, s.uiStyle.name)
             .putString(KEY_THEME_MODE, s.themeMode.name)
+            .putString(KEY_ACCENT_COLOR, s.accentColor.name)
             .putBoolean(KEY_AUTO_OPEN_PREVIEW, s.autoOpenPreview)
             .putBoolean(KEY_KILL_ON_CLOSE, s.killOnClose)
+            .putString(KEY_HUMANIZE_LEVEL, s.humanizeLevel.name)
+            .putBoolean(KEY_DISCLAIMER_ACCEPTED, s.disclaimerAccepted)
+            .putBoolean(KEY_ONBOARDING_DONE, s.onboardingDone)
+            .putBoolean(KEY_SCHEDULE_ENABLED, s.scheduleEnabled)
+            .putInt(KEY_SCHEDULE_INTERVAL_HOURS, s.scheduleIntervalHours)
+            .putLong(KEY_SCHEDULE_NEXT_MS, s.scheduleNextTriggerMs)
+            .putBoolean(KEY_QUIET_ENABLED, s.quietHoursEnabled)
+            .putInt(KEY_QUIET_START, s.quietStartHour)
+            .putInt(KEY_QUIET_END, s.quietEndHour)
+            .putBoolean(KEY_MUTE_DURING_RUN, s.muteDuringRun)
+            .putBoolean(KEY_AUTO_BUY_MATERIALS, s.autoBuyMaterials)
+            .putString(KEY_DFM_STATIONS, encodeStations(s.dfmStations))
             .apply()
     }
 }

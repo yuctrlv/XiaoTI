@@ -3,7 +3,10 @@ package com.xiaoti.auto.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.widget.Toast
+import androidx.compose.ui.graphics.asImageBitmap
+import java.io.File
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,6 +29,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -86,6 +90,7 @@ fun LogPage(
     var query by remember { mutableStateOf("") }
     var wordWrap by remember { mutableStateOf(true) }
     var confirmClear by remember { mutableStateOf(false) }
+    var viewingSnapshot by remember { mutableStateOf<RunLog.Entry?>(null) }
     var statusTip by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) { RunLog.reload() }
@@ -94,7 +99,7 @@ fun LogPage(
         val byKind = when (filter) {
             LogFilter.ALL -> all
             LogFilter.RECOGNIZE -> all.filter { it.kind == RunLog.Kind.MATCH || it.kind == RunLog.Kind.OCR }
-            LogFilter.ACTION -> all.filter { it.kind == RunLog.Kind.ACT }
+            LogFilter.ACTION -> all.filter { it.kind == RunLog.Kind.ACT || it.kind == RunLog.Kind.SCROLL }
             LogFilter.SYSTEM -> all.filter { it.kind == RunLog.Kind.TASK || it.kind == RunLog.Kind.SYS }
         }
         val q = query.trim()
@@ -254,11 +259,11 @@ fun LogPage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Image(
-                        painter = painterResource(R.drawable.link_pixel),
+                    Icon(
+                        imageVector = Icons.Filled.Add,
                         contentDescription = "空日志",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.size(48.dp),
+                        tint = c.primary,
+                        modifier = Modifier.size(36.dp),
                     )
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
@@ -302,6 +307,9 @@ fun LogPage(
                         onCopy = {
                             copyText("dfm-log-line", formatSingleLine(entry), "已复制该条日志")
                         },
+                        onViewSnapshot = if (entry.imagePath.isNotBlank() && File(entry.imagePath).isFile) {
+                            { viewingSnapshot = entry }
+                        } else null,
                     )
                 }
             }
@@ -321,6 +329,39 @@ fun LogPage(
             onDismiss = { confirmClear = false },
         )
     }
+
+    viewingSnapshot?.let { entry ->
+        val bmp = remember(entry.imagePath) { BitmapFactory.decodeFile(entry.imagePath) }
+        LspDialog(onDismissRequest = { viewingSnapshot = null }) {
+            Text("报错现场截图", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
+            Text(
+                "${RunLog.formatTime(entry.at)} · ${entry.text}",
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = c.onSurfaceVariant,
+            )
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "现场截图",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black),
+                )
+            } else {
+                Text("截图文件已清理或无法读取", fontSize = 12.sp, color = c.error)
+            }
+            LspButton(
+                text = "关闭",
+                kind = LspButtonKind.PRIMARY,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { viewingSnapshot = null },
+            )
+        }
+    }
 }
 
 private fun formatSingleLine(e: RunLog.Entry): String = buildString {
@@ -337,11 +378,13 @@ private fun LogEntryRow(
     entry: RunLog.Entry,
     wordWrap: Boolean,
     onCopy: () -> Unit,
+    onViewSnapshot: (() -> Unit)? = null,
 ) {
     val c = LspTheme.colors
     val accent = when (entry.kind) {
         RunLog.Kind.MATCH -> c.primary
         RunLog.Kind.ACT -> c.warning
+        RunLog.Kind.SCROLL -> Color(0xFF06B6D4)
         RunLog.Kind.TASK -> Color(0xFF3B82F6)
         RunLog.Kind.OCR -> Color(0xFF8B5CF6)
         else -> c.onSurfaceVariant
@@ -395,6 +438,14 @@ private fun LogEntryRow(
                         lineHeight = 16.sp,
                         color = c.onSurface,
                         maxLines = if (wordWrap) Int.MAX_VALUE else 1,
+                    )
+                }
+                if (onViewSnapshot != null) {
+                    LspBadge(
+                        text = "🖼 查看现场截图",
+                        bg = c.errorContainer,
+                        fg = c.onErrorContainer,
+                        onClick = onViewSnapshot,
                     )
                 }
             }

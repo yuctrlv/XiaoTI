@@ -20,6 +20,10 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.Icon
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -87,11 +91,8 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.xiaoti.auto.MainActivity
 import com.xiaoti.auto.R
 import com.xiaoti.auto.automation.AutomationRunner
-import com.xiaoti.auto.automation.TeachRecorder
-import com.xiaoti.auto.rules.RunTargetStore
 import com.xiaoti.auto.settings.AppSettings
 import com.xiaoti.auto.virtual.VirtualScreenClient
-import com.xiaoti.auto.vision.CaptureBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -249,7 +250,7 @@ object OverlayPanel {
                         }
                         val controller = remember(mode) { ThemeController(mode) }
                         MiuixTheme(controller = controller) {
-                            LspThemeProvider(style = cfg.uiStyle, themeMode = cfg.themeMode) {
+                            LspThemeProvider(style = cfg.uiStyle, themeMode = cfg.themeMode, accentColor = cfg.accentColor) {
                                 OverlayContent(
                                     appCtx = appCtx,
                                     autoOpenPreview = cfg.autoOpenPreview,
@@ -389,7 +390,6 @@ object OverlayPanel {
         val previewOpen by previewOpenState.collectAsState()
         val touchStamp by lastTouchAt.collectAsState()
         val auto by AutomationRunner.state.collectAsState()
-        val teach by TeachRecorder.state.collectAsState()
         val screen by VirtualScreenClient.state.collectAsState()
         val liveFrame by VirtualScreenClient.livePreviewFrame.collectAsState()
         val scope = rememberCoroutineScope()
@@ -440,8 +440,6 @@ object OverlayPanel {
             label = "overlayIdleAlpha",
         )
 
-        val orbRes = if (auto.running) R.drawable.link_stock_mint else R.drawable.link_stock_gold
-
         if (!expanded) {
             val dotColor = when {
                 auto.needsUser -> c.error
@@ -464,11 +462,11 @@ object OverlayPanel {
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Image(
-                    painter = painterResource(orbRes),
+                Icon(
+                    imageVector = if (auto.running) Icons.Filled.PlayArrow else Icons.Filled.Star,
                     contentDescription = "小替悬浮球",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.size(34.dp),
+                    tint = if (auto.running) c.primary else Color(0xFFF59E0B),
+                    modifier = Modifier.size(26.dp),
                 )
                 Box(
                     modifier = Modifier
@@ -508,11 +506,11 @@ object OverlayPanel {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Image(
-                            painter = painterResource(orbRes),
+                        Icon(
+                            imageVector = if (auto.running) Icons.Filled.PlayArrow else Icons.Filled.Star,
                             contentDescription = "小替",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.size(26.dp),
+                            tint = if (auto.running) c.primary else Color(0xFFF59E0B),
+                            modifier = Modifier.size(22.dp),
                         )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Row(
@@ -560,50 +558,6 @@ object OverlayPanel {
                         OverlayCircleBtn("✕", bg = c.surfaceVariant, fg = c.onSurfaceVariant) { onHide() }
                     }
 
-                    // ── 视觉录制示教状态栏（边点下方画面边自动生成识别规则！） ──
-                    if (teach.mode == TeachRecorder.Mode.RECORDING) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.errorContainer)
-                                .padding(horizontal = 9.dp, vertical = 7.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Text(
-                                text = "🔴 示教录制中 · 已录 ${teach.steps.size} 步" +
-                                    if (teach.processingCount > 0) "（处理中…）" else " · 直接点下方画面操作",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = c.onErrorContainer,
-                                maxLines = 1,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                OverlayTileBtn(
-                                    text = "完成并生成步骤(${teach.steps.size})",
-                                    bg = c.primary,
-                                    fg = c.onPrimary,
-                                    enabled = teach.steps.isNotEmpty() && teach.processingCount == 0,
-                                    modifier = Modifier.weight(1.4f),
-                                    onClick = {
-                                        onToggleExpand(false, isLandscape)
-                                        TeachRecorder.finishToReview(appCtx)
-                                    },
-                                )
-                                OverlayTileBtn(
-                                    text = "取消录制",
-                                    bg = c.surface,
-                                    fg = c.onSurface,
-                                    modifier = Modifier.weight(0.8f),
-                                    onClick = { TeachRecorder.cancel() },
-                                )
-                            }
-                        }
-                    }
-
                     // ── 高帧率扶正交互式副屏画面（支持直接点按 + 滑动人工接管！） ──
                     AnimatedVisibility(
                         visible = previewOpen && ready,
@@ -648,12 +602,8 @@ object OverlayPanel {
                                                     ?: return@awaitEachGesture
                                                 if (dist < 16f) {
                                                     tapFeedback = downPos
-                                                    if (TeachRecorder.state.value.mode == TeachRecorder.Mode.RECORDING) {
-                                                        TeachRecorder.recordTapAndForward(appCtx, startRatio.first, startRatio.second)
-                                                    } else {
-                                                        scope.launch(Dispatchers.IO) {
-                                                            VirtualScreenClient.tap(startRatio.first, startRatio.second)
-                                                        }
+                                                    scope.launch(Dispatchers.IO) {
+                                                        VirtualScreenClient.tap(startRatio.first, startRatio.second)
                                                     }
                                                 } else {
                                                     val endRatio = fitOverlayRatio(bmp.width, bmp.height, boxW, boxH, lastPos)
@@ -816,76 +766,22 @@ object OverlayPanel {
                         }
                     }
 
-                    // ── 一站式建步骤 + 视觉录制示教快捷行 ──
-                    if (teach.mode != TeachRecorder.Mode.RECORDING) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            LspButton(
-                                text = if (cropBusy) "截屏中…" else if (ready) "一站式建步骤" else "一站式截主屏",
-                                kind = LspButtonKind.PRIMARY,
-                                enabled = !cropBusy,
-                                height = 36.dp,
-                                fontSize = 11,
-                                modifier = Modifier.weight(1.2f),
-                                onClick = {
-                                    cropBusy = true
-                                    val useMain = !ready
-                                    if (useMain) setTemporarilyHidden(true)
-                                    onToggleExpand(false, isLandscape)
-                                    scope.launch {
-                                        CaptureBridge.captureAndOpenCropper(appCtx, useMainScreen = useMain, twoStage = true)
-                                        cropBusy = false
-                                    }
-                                },
-                            )
-                            if (ready) {
-                                OverlayTileBtn(
-                                    text = "录制示教",
-                                    bg = c.warningContainer,
-                                    fg = c.onWarningContainer,
-                                    enabled = !cropBusy,
-                                    modifier = Modifier.weight(0.9f).height(36.dp),
-                                    onClick = {
-                                        previewOpenState.value = true
-                                        TeachRecorder.startRecording(RunTargetStore.load(appCtx))
-                                    },
-                                )
-                                OverlayTileBtn(
-                                    text = "截主屏",
-                                    bg = c.surfaceVariant,
-                                    fg = c.onSurface,
-                                    enabled = !cropBusy,
-                                    modifier = Modifier.weight(0.75f).height(36.dp),
-                                    onClick = {
-                                        cropBusy = true
-                                        setTemporarilyHidden(true)
-                                        onToggleExpand(false, isLandscape)
-                                        scope.launch {
-                                            CaptureBridge.captureAndOpenCropper(appCtx, useMainScreen = true, twoStage = true)
-                                            cropBusy = false
-                                        }
-                                    },
-                                )
-                            } else if (!autoOpenPreview) {
-                                OverlayTileBtn(
-                                    text = "回小替",
-                                    bg = c.surfaceVariant,
-                                    fg = c.onSurface,
-                                    modifier = Modifier.weight(0.85f).height(36.dp),
-                                    onClick = {
-                                        onToggleExpand(false, isLandscape)
-                                        runCatching {
-                                            appCtx.startActivity(
-                                                Intent(appCtx, MainActivity::class.java)
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                                            )
-                                        }
-                                    },
-                                )
-                            }
-                        }
+                    if (!ready && !autoOpenPreview) {
+                        OverlayTileBtn(
+                            text = "回到小替",
+                            bg = c.surfaceVariant,
+                            fg = c.onSurface,
+                            modifier = Modifier.fillMaxWidth().height(36.dp),
+                            onClick = {
+                                onToggleExpand(false, isLandscape)
+                                runCatching {
+                                    appCtx.startActivity(
+                                        Intent(appCtx, MainActivity::class.java)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                                    )
+                                }
+                            },
+                        )
                     }
                 }
             }

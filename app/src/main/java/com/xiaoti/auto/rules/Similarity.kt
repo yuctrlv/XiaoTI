@@ -42,13 +42,21 @@ object Similarity {
         val l = line.trim().lowercase()
         if (t.isEmpty() || l.isEmpty()) return 0f
         if (l.contains(t)) return 1f
-        if (l.length <= t.length) return ratio(t, l)
+        // 去空格二次包含匹配：防止 OCR 把 "7.62x51mm M62" 拆成 "7.62x51 mm M62" 漏判
+        val tNoSp = t.replace(" ", "")
+        val lNoSp = l.replace(" ", "")
+        if (tNoSp.isNotEmpty() && lNoSp.contains(tNoSp)) return 1f
+        // OCR 常见 0/o 字形混淆容错（如 H09 <-> HO9、OE2 <-> 0E2、RK-0 <-> RK-O）
+        val tNorm = tNoSp.replace('0', 'o')
+        val lNorm = lNoSp.replace('0', 'o')
+        if (tNorm.isNotEmpty() && lNorm.contains(tNorm)) return 0.96f
+        if (lNorm.length <= tNorm.length) return ratio(tNorm, lNorm)
 
         var best = 0f
-        val w = t.length
+        val w = tNorm.length
         var i = 0
-        while (i + w <= l.length) {
-            val r = ratio(t, l.substring(i, i + w))
+        while (i + w <= lNorm.length) {
+            val r = ratio(tNorm, lNorm.substring(i, i + w))
             if (r > best) best = r
             if (best >= 1f) return 1f
             i++

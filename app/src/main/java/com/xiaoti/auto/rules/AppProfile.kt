@@ -51,6 +51,18 @@ data class AppProfile(
 
     fun taskOf(id: String): Task? = tasks.firstOrNull { it.id == id }
 
+    /** 扫描规则库中已绑定的续造道具方案名（来自 craftItemTemplates 或 craft:<道具>） */
+    fun discoverStationCraftItems(stationId: String): List<String> =
+        tasks.flatMap { it.rules }
+            .filter { it.bindStation == stationId }
+            .flatMap { r ->
+                val fromMap = if (r.bindRole == "craft_slot") r.craftItemTemplates.keys.toList() else emptyList()
+                val fromLegacy = if (r.bindRole.startsWith("craft:")) listOf(r.bindRole.removePrefix("craft:").trim()) else emptyList()
+                fromMap + fromLegacy
+            }
+            .filter { it.isNotBlank() }
+            .distinct()
+
     companion object {
         fun empty(packageName: String = "", appName: String = ""): AppProfile =
             AppProfile(packageName = packageName, appName = appName)
@@ -350,6 +362,33 @@ object AppStore {
             )
         }
         if (r.groupName.isNotBlank()) put("groupName", r.groupName)
+        if (r.excludeText.isNotEmpty()) put("excludeText", JSONArray(r.excludeText))
+        if (r.useTargetRoi) {
+            put("useTargetRoi", true)
+            put("targetRoiLeft", round2(r.targetRoiLeft))
+            put("targetRoiTop", round2(r.targetRoiTop))
+            put("targetRoiRight", round2(r.targetRoiRight))
+            put("targetRoiBottom", round2(r.targetRoiBottom))
+        }
+        if (r.useSafeTapBox) {
+            put("useSafeTapBox", true)
+            put("safeTapLeft", round2(r.safeTapLeft))
+            put("safeTapTop", round2(r.safeTapTop))
+            put("safeTapRight", round2(r.safeTapRight))
+            put("safeTapBottom", round2(r.safeTapBottom))
+        }
+        if (r.isInterrupt) put("isInterrupt", true)
+        if (r.stepTimeoutSec > 0) put("stepTimeoutSec", r.stepTimeoutSec)
+        if (r.scrollDir != ScrollDir.UP) put("scrollDir", r.scrollDir.name)
+        if (r.scrollStrength != ScrollStrength.NORMAL) put("scrollStrength", r.scrollStrength.name)
+        if (r.optionalStep) put("optionalStep", true)
+        if (r.bindStation.isNotBlank()) put("bindStation", r.bindStation)
+        if (r.bindRole.isNotBlank()) put("bindRole", r.bindRole)
+        if (r.craftItemTemplates.isNotEmpty()) {
+            put("craftItemTemplates", JSONObject().apply {
+                r.craftItemTemplates.forEach { (k, v) -> put(k, v) }
+            })
+        }
         if (!r.enabled) put("enabled", false)
     }
 
@@ -374,6 +413,9 @@ object AppStore {
             "NOTIFY_AND_TAP" -> RuleAct.NOTIFY_AND_TAP
             "NOTHING" -> RuleAct.NOTHING
             "TAP" -> RuleAct.TAP
+            "SKIP_STAGE" -> RuleAct.SKIP_STAGE
+            "READ_COUNTDOWN" -> RuleAct.READ_COUNTDOWN
+            "SWIPE" -> RuleAct.SWIPE
             // 兼容旧版数据：未显式写入 act 字段时，按是否存在模板图/目标文字/固定坐标推断动作类型
             else -> when {
                 templateFiles.isNotEmpty() -> RuleAct.TAP
@@ -403,6 +445,10 @@ object AppStore {
                 }.getOrNull()?.let { chainList.add(it) }
             }
         }
+        val exclArr = o.optJSONArray("excludeText")
+        val excludeWords = if (exclArr != null) {
+            (0 until exclArr.length()).mapNotNull { exclArr.optString(it, "").takeIf { s -> s.isNotBlank() } }
+        } else emptyList()
         return ScreenRule(
             id = o.optString("id").ifBlank { "r" + System.nanoTime() },
             name = o.optString("name", "").trim(),
@@ -439,6 +485,36 @@ object AppStore {
             chain = chainList,
             groupName = o.optString("groupName", "").trim(),
             enabled = o.optBoolean("enabled", true),
+            excludeText = excludeWords,
+            useTargetRoi = o.optBoolean("useTargetRoi", false),
+            targetRoiLeft = o.optDouble("targetRoiLeft", 0.0).toFloat().coerceIn(0f, 1f),
+            targetRoiTop = o.optDouble("targetRoiTop", 0.0).toFloat().coerceIn(0f, 1f),
+            targetRoiRight = o.optDouble("targetRoiRight", 1.0).toFloat().coerceIn(0f, 1f),
+            targetRoiBottom = o.optDouble("targetRoiBottom", 1.0).toFloat().coerceIn(0f, 1f),
+            useSafeTapBox = o.optBoolean("useSafeTapBox", false),
+            safeTapLeft = o.optDouble("safeTapLeft", 0.2).toFloat().coerceIn(0f, 1f),
+            safeTapTop = o.optDouble("safeTapTop", 0.2).toFloat().coerceIn(0f, 1f),
+            safeTapRight = o.optDouble("safeTapRight", 0.8).toFloat().coerceIn(0f, 1f),
+            safeTapBottom = o.optDouble("safeTapBottom", 0.8).toFloat().coerceIn(0f, 1f),
+            isInterrupt = o.optBoolean("isInterrupt", false),
+            stepTimeoutSec = o.optInt("stepTimeoutSec", 0).coerceAtLeast(0),
+            scrollDir = runCatching { ScrollDir.valueOf(o.optString("scrollDir", ScrollDir.UP.name)) }
+                .getOrDefault(ScrollDir.UP),
+            scrollStrength = runCatching { ScrollStrength.valueOf(o.optString("scrollStrength", ScrollStrength.NORMAL.name)) }
+                .getOrDefault(ScrollStrength.NORMAL),
+            optionalStep = o.optBoolean("optionalStep", false),
+            bindStation = o.optString("bindStation", "").trim(),
+            bindRole = o.optString("bindRole", "").trim(),
+            craftItemTemplates = o.optJSONObject("craftItemTemplates")?.let { obj ->
+                buildMap {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optString(k, "").trim()
+                        if (k.isNotBlank() && v.isNotBlank()) put(k, v)
+                    }
+                }
+            } ?: emptyMap(),
         )
     }
 
@@ -481,9 +557,36 @@ object ProgressStore {
 
     fun clear(context: Context, packageName: String) {
         prefs(context).edit().remove(key(packageName)).apply()
-        Log.i(TAG, "已清掉 $packageName 的进度")
+        clearScrollPositions(context, packageName)
+        Log.i(TAG, "已清掉 $packageName 的进度与滚动位置缓存")
+    }
+
+    /** 滚动查找位置记忆：记住某条规则上次在第几屏命中（1-based；0 = 无记录） */
+    fun saveScrollPos(context: Context, packageName: String, ruleId: String, page: Int) {
+        if (packageName.isBlank() || ruleId.isBlank() || page <= 0) return
+        prefs(context).edit().putInt(scrollKey(packageName, ruleId), page).apply()
+    }
+
+    fun loadScrollPos(context: Context, packageName: String, ruleId: String): Int {
+        if (packageName.isBlank() || ruleId.isBlank()) return 0
+        return prefs(context).getInt(scrollKey(packageName, ruleId), 0).coerceAtLeast(0)
+    }
+
+    fun clearScrollPos(context: Context, packageName: String, ruleId: String) {
+        if (packageName.isBlank() || ruleId.isBlank()) return
+        prefs(context).edit().remove(scrollKey(packageName, ruleId)).apply()
+    }
+
+    fun clearScrollPositions(context: Context, packageName: String) {
+        if (packageName.isBlank()) return
+        val prefix = "sp_${packageName}_"
+        val p = prefs(context)
+        val ed = p.edit()
+        p.all.keys.filter { it.startsWith(prefix) }.forEach { ed.remove(it) }
+        ed.apply()
     }
 
     private fun key(packageName: String) = "p_$packageName"
+    private fun scrollKey(packageName: String, ruleId: String) = "sp_${packageName}_$ruleId"
     private fun prefs(context: Context) = PrefsCompat.open(context, PREFS, "progress")
 }

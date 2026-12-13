@@ -16,6 +16,7 @@ object RunnerPolicy {
         TIMEOUT,       // 超过设定等待时间仍未识别到当前步/后续步，原地挂起等用户决定
         TAP_FAILED,    // 连续点击失败，原地挂起等用户检查目标位置
         ANALYZE_ERROR, // 当前帧识别出错，原地暂停防误跳步
+        LOOP_GUARD,    // 同一步或拦截步短时间内反复触发，疑似死循环熔断挂起
     }
 
     /**
@@ -323,5 +324,264 @@ object RunnerPolicy {
         val absCx = (localLeft + localRight) * 0.5f + roiOffsetX
         val absCy = (localTop + localBottom) * 0.5f + roiOffsetY
         return (absCx / fw).coerceIn(0f, 1f) to (absCy / fh).coerceIn(0f, 1f)
+    }
+
+    /**
+     * 滚动到底检测（纯逻辑）：
+     * 前后两屏在滚动区域内的平均像素变化率（0~100%）低于阈值即判定已滑到底，避免继续空滑。
+     */
+    fun isScrollBottomReached(
+        frameDiffPercent: Float,
+        thresholdPercent: Float = 2.5f,
+    ): Boolean = frameDiffPercent >= 0f && frameDiffPercent <= thresholdPercent
+
+    /**
+     * 计算前后两屏 OCR 文本行的重合率（0~1），无法判断（任一屏为空）时返回 -1f。
+     * 过滤掉纯数字、延迟(ms)、单字符噪点，专注对比列表条目文字是否真的翻页了。
+     */
+    fun ocrLineOverlapRatio(
+        prevLines: List<String>,
+        currLines: List<String>,
+    ): Float {
+        fun normalizeSet(lines: List<String>): Set<String> = lines.mapNotNull { raw ->
+            val s = raw.trim().lowercase().replace(Regex("\\s+"), "")
+            if (s.length < 2) return@mapNotNull null
+            if (s.all { it.isDigit() || it in ".,:+-/%" }) return@mapNotNull null
+            if (s.endsWith("ms") && s.dropLast(2).any { it.isDigit() }) return@mapNotNull null
+            if (s.contains("uid:")) return@mapNotNull null
+            s
+        }.toSet()
+        val prevSet = normalizeSet(prevLines)
+        val currSet = normalizeSet(currLines)
+        if (prevSet.isEmpty() || currSet.isEmpty()) return -1f
+        val common = prevSet.intersect(currSet).size
+        return common.toFloat() / maxOf(prevSet.size, currSet.size).toFloat()
+    }
+
+    /**
+     * 双保险滚动到底检测（像素变化率 + OCR 文本重合率）：
+     * - 深色/黑底列表（如制造台）翻页后大部分底色像素仍是黑的，平均像素差可能只有 1.0%~1.8%；
+     * - 若 OCR 文本行已明显翻新（重合率 < ocrSameThreshold），绝不误判到底；
+     * - 仅当文字几乎没变（重合率 >= ocrSameThreshold）且像素变化率 <= pixelThreshold 时，才判定到底；
+     * - 无 OCR 文本时（ocrOverlapRatio < 0f），回退到纯像素变化率检测。
+     */
+    fun isScrollBottomReachedWithOcr(
+        frameDiffPercent: Float,
+        ocrOverlapRatio: Float,
+        pixelThreshold: Float = 2.5f,
+        ocrSameThreshold: Float = 0.85f,
+    ): Boolean {
+        if (ocrOverlapRatio < 0f) {
+            return isScrollBottomReached(frameDiffPercent, pixelThreshold)
+        }
+        return ocrOverlapRatio >= ocrSameThreshold && isScrollBottomReached(frameDiffPercent, pixelThreshold)
+    }
+
+    /**
+     * 滚动查找页码计划（纯逻辑）：
+     * - 若有位置记忆（rememberedPage 在 1..maxPages 之间），优先返回 [rememberedPage] 作为直奔校验目标；
+     * - 校验失败或无记忆时，按 1..maxPages 顺序扫描。
+     */
+    fun planScrollPages(rememberedPage: Int, maxPages: Int): List<Int> {
+        val cap = maxPages.coerceIn(1, 20)
+        val result = mutableListOf<Int>()
+        if (rememberedPage in 1..cap) {
+            result.add(rememberedPage)
+        }
+        for (p in 1..cap) {
+            if (p != rememberedPage) result.add(p)
+        }
+        return result
+    }
+
+    /**
+     * 死循环熔断保护（LOOP_GUARD）：
+     * 若同一个拦截步或同一步在 [windowMs]（默认 60 秒）内命中次数达到 [maxHits]（默认 5 次），
+     * 判定陷入死循环，立即挂起并通知人工处理。
+     */
+    fun shouldTriggerLoopGuard(
+        recentHitTimestampsMs: List<Long>,
+        nowMs: Long,
+        windowMs: Long = 60_000L,
+        maxHits: Int = 5,
+    ): Boolean {
+        val cap = maxHits.coerceAtLeast(1)
+        val cutoff = nowMs - windowMs.coerceAtLeast(1000L)
+        val count = recentHitTimestampsMs.count { it in cutoff..nowMs }
+        return count >= cap
+    }
+
+    /**
+     * 拟人化点击坐标偏移（纯逻辑）：
+     * @param randX / @param randY 范围 [-1f, 1f] 的随机数
+     * @param radiusNorm 允许偏移的归一化半径（0 表示关闭偏移）
+     */
+    fun humanizeOffset(
+        nx: Float,
+        ny: Float,
+        radiusNorm: Float,
+        randX: Float,
+        randY: Float,
+    ): Pair<Float, Float> {
+        if (radiusNorm <= 0f) return nx.coerceIn(0.01f, 0.99f) to ny.coerceIn(0.01f, 0.99f)
+        val dx = randX.coerceIn(-1f, 1f) * radiusNorm
+        val dy = randY.coerceIn(-1f, 1f) * radiusNorm
+        return (nx + dx).coerceIn(0.01f, 0.99f) to (ny + dy).coerceIn(0.01f, 0.99f)
+    }
+
+    /**
+     * 命中框内安全点击子区域映射（跨分辨率）：
+     * 在模板或文字命中外框 [boxLeft..boxRight, boxTop..boxBottom] 内，
+     * 按相对比例 [safeLeft..safeRight, safeTop..safeBottom] 随机采样点击坐标。
+     */
+    fun computeSafeBoxTap(
+        boxLeft: Float,
+        boxTop: Float,
+        boxRight: Float,
+        boxBottom: Float,
+        safeLeft: Float,
+        safeTop: Float,
+        safeRight: Float,
+        safeBottom: Float,
+        randX: Float,
+        randY: Float,
+    ): Pair<Float, Float> {
+        val sl = safeLeft.coerceIn(0.05f, 0.95f)
+        val sr = safeRight.coerceIn(sl, 0.95f)
+        val st = safeTop.coerceIn(0.05f, 0.95f)
+        val sb = safeBottom.coerceIn(st, 0.95f)
+        val rx = sl + (sr - sl) * randX.coerceIn(0f, 1f)
+        val ry = st + (sb - st) * randY.coerceIn(0f, 1f)
+        val tx = (boxLeft + (boxRight - boxLeft) * rx).coerceIn(0.01f, 0.99f)
+        val ty = (boxTop + (boxBottom - boxTop) * ry).coerceIn(0.01f, 0.99f)
+        return tx to ty
+    }
+
+    /** 分阶段合集切分元数据（零 Android 依赖，供 JVM 单测） */
+    data class StageRuleMeta(
+        val id: String,
+        val groupName: String,
+        val enabled: Boolean,
+        val isInterrupt: Boolean,
+        val bindStation: String,
+        val bindRole: String,
+    )
+
+    data class StageSlice(
+        val stageName: String,
+        val ruleIds: List<String>,
+    )
+
+    /**
+     * 按合集（groupName）与前台配置（enabledStations / selectedCraftByStation）切分严格隔离的执行阶段：
+     * - 未勾选的制造台合集整段跳过；
+     * - 选「仅收菜」跳过全部 craft:* 合集；选「M62」则只保留 craft:M62 合集；
+     * - 相邻同 groupName 归为同一个独立 Stage，未分组单步各自独立，绝不跨阶段误判。
+     */
+    fun buildExecutionStages(
+        rules: List<StageRuleMeta>,
+        enabledStations: Set<String>,
+        selectedCraftByStation: Map<String, String>,
+    ): List<StageSlice> {
+        val filtered = rules.filter { r ->
+            if (!r.enabled || r.isInterrupt) return@filter false
+            if (r.bindStation.isNotBlank() && r.bindStation !in enabledStations) return@filter false
+            if (r.bindRole == "craft_slot" || r.bindRole == "craft_after") {
+                val wanted = selectedCraftByStation[r.bindStation].orEmpty().trim()
+                if (wanted.isBlank()) return@filter false
+            } else if (r.bindRole.startsWith("craft:")) {
+                val plan = r.bindRole.removePrefix("craft:").trim()
+                val wanted = selectedCraftByStation[r.bindStation].orEmpty().trim()
+                if (wanted.isBlank() || !wanted.equals(plan, ignoreCase = true)) return@filter false
+            }
+            true
+        }
+        if (filtered.isEmpty()) return emptyList()
+        val stages = mutableListOf<StageSlice>()
+        var curGroup = ""
+        val curIds = mutableListOf<String>()
+        for (r in filtered) {
+            val g = r.groupName.trim()
+            if (g.isBlank()) {
+                if (curIds.isNotEmpty()) {
+                    stages.add(StageSlice(curGroup, curIds.toList()))
+                    curIds.clear()
+                    curGroup = ""
+                }
+                stages.add(StageSlice("", listOf(r.id)))
+            } else if (g == curGroup && curIds.isNotEmpty()) {
+                curIds.add(r.id)
+            } else {
+                if (curIds.isNotEmpty()) {
+                    stages.add(StageSlice(curGroup, curIds.toList()))
+                    curIds.clear()
+                }
+                curGroup = g
+                curIds.add(r.id)
+            }
+        }
+        if (curIds.isNotEmpty()) {
+            stages.add(StageSlice(curGroup, curIds.toList()))
+        }
+        return stages
+    }
+
+    /**
+     * 解析游戏剩余倒计时文本为总秒数（支持 HH:MM:SS、MM:SS、X小时Y分Z秒 等格式）。
+     * 无法解析出正数秒时返回 -1L。
+     */
+    fun parseCountdownSeconds(rawText: String): Long {
+        if (rawText.isBlank()) return -1L
+        val cleaned = rawText.trim().replace('：', ':')
+        // 1. HH:MM:SS 或 H:MM:SS
+        Regex("""(\d{1,3})[:.](\d{1,2})[:.](\d{1,2})""").find(cleaned)?.let { m ->
+            val h = m.groupValues[1].toLongOrNull() ?: 0L
+            val min = m.groupValues[2].toLongOrNull() ?: 0L
+            val sec = m.groupValues[3].toLongOrNull() ?: 0L
+            if (min < 60 && sec < 60) {
+                val total = h * 3600L + min * 60L + sec
+                if (total > 0L) return total
+            }
+        }
+        // 2. MM:SS
+        Regex("""(\d{1,3}):(\d{1,2})""").find(cleaned)?.let { m ->
+            val min = m.groupValues[1].toLongOrNull() ?: 0L
+            val sec = m.groupValues[2].toLongOrNull() ?: 0L
+            if (sec < 60) {
+                val total = min * 60L + sec
+                if (total > 0L) return total
+            }
+        }
+        // 3. 中文 X小时Y分Z秒 / X时Y分 / Y分Z秒
+        var total = 0L
+        var matchedAny = false
+        Regex("""(\d+)\s*(?:小时|时|h|H)""").find(cleaned)?.let {
+            total += (it.groupValues[1].toLongOrNull() ?: 0L) * 3600L
+            matchedAny = true
+        }
+        Regex("""(\d+)\s*(?:分钟|分|m|M)""").find(cleaned)?.let {
+            total += (it.groupValues[1].toLongOrNull() ?: 0L) * 60L
+            matchedAny = true
+        }
+        Regex("""(\d+)\s*(?:秒钟|秒|s|S)""").find(cleaned)?.let {
+            total += (it.groupValues[1].toLongOrNull() ?: 0L)
+            matchedAny = true
+        }
+        return if (matchedAny && total > 0L) total else -1L
+    }
+
+    /**
+     * 解析制造台等级文本（如 "Lv.2" / "LV 3" / "2级"），返回 1..3；无法解析返回 0。
+     */
+    fun parseStationLevel(rawText: String): Int {
+        if (rawText.isBlank()) return 0
+        val cleaned = rawText.trim()
+        Regex("""[Ll][Vv]\.?\s*([1-3])""").find(cleaned)?.let { m ->
+            return m.groupValues[1].toIntOrNull() ?: 0
+        }
+        Regex("""([1-3])\s*级""").find(cleaned)?.let { m ->
+            return m.groupValues[1].toIntOrNull() ?: 0
+        }
+        return 0
     }
 }

@@ -18,6 +18,28 @@ enum class RuleAct {
 
     /** 什么都不做，只是记一下看到过 */
     NOTHING,
+
+    /** 命中后立即结束当前合集/阶段，跳入下一个合集 */
+    SKIP_STAGE,
+
+    /** 只框选区域识别制造剩余倒计时，不点击 */
+    READ_COUNTDOWN,
+
+    /** 直接按设定方向与力度滑动屏幕 */
+    SWIPE,
+}
+
+enum class ScrollDir(val label: String) {
+    UP("上滑（往下翻列表）"),
+    DOWN("下滑（往上翻列表）"),
+    LEFT("左滑"),
+    RIGHT("右滑"),
+}
+
+enum class ScrollStrength(val label: String, val spanRatio: Float, val durationMs: Int, val desc: String) {
+    GENTLE("轻柔微移", 0.18f, 750, "慢推稳停无惯性，一格一格找防滑过头"),
+    NORMAL("标准翻屏", 0.28f, 780, "慢推半屏无惯性，前后屏留重叠防甩飞目标"),
+    STRONG("大幅快翻", 0.55f, 380, "较大跨度快滚，适合长列表快速到底"),
 }
 
 /** 单步重复执行模式（每一遍都重新抓帧识别确认画面后再点击，绝不盲戳旧坐标） */
@@ -128,6 +150,35 @@ data class ScreenRule(
     /** 所属规则合集名称（非空时，相邻同合集步骤在列表中自动折叠归组） */
     val groupName: String = "",
     val enabled: Boolean = true,
+    /** 整屏 OCR 排除词：画面中出现任一排除词则本规则判定为不命中（防弹窗遮挡误判） */
+    val excludeText: List<String> = emptyList(),
+    /** 目标点击区域锁：全屏多词确认页面后，仅在该区域内寻找 targetText 点击（防同名标题误点） */
+    val useTargetRoi: Boolean = false,
+    val targetRoiLeft: Float = 0f,
+    val targetRoiTop: Float = 0f,
+    val targetRoiRight: Float = 1f,
+    val targetRoiBottom: Float = 1f,
+    /** 命中框内安全点击子区域（相对框自身宽高的 0~1 比例，跨分辨率安全点击） */
+    val useSafeTapBox: Boolean = false,
+    val safeTapLeft: Float = 0.2f,
+    val safeTapTop: Float = 0.2f,
+    val safeTapRight: Float = 0.8f,
+    val safeTapBottom: Float = 0.8f,
+    /** 是否为全局拦截步（每帧优先检查，处理完不推进主流程指针） */
+    val isInterrupt: Boolean = false,
+    /** 单步独立超时秒数（0 表示跟随全局设置） */
+    val stepTimeoutSec: Int = 0,
+    /** 滑动方向与力度（支持模板图与文字双模滑动查找，以及 SWIPE 动作） */
+    val scrollDir: ScrollDir = ScrollDir.UP,
+    val scrollStrength: ScrollStrength = ScrollStrength.NORMAL,
+    /** true = 可选步骤（未出现自动跳过）；false = 必经步骤（超时截现场图报错停止） */
+    val optionalStep: Boolean = false,
+    /** 绑定制造台 ID（"" = 公共必跑；tech/workbench/pharmacy/armor） */
+    val bindStation: String = "",
+    /** 绑定角色（"" = 常规；collect = 收菜领取；craft_slot = 动态道具槽；craft_after = 选完道具后的续造步；no_material = 缺材料处理） */
+    val bindRole: String = "",
+    /** 动态道具槽映射：道具名 -> 对应模板图文件名（仅在 bindRole == "craft_slot" 时使用） */
+    val craftItemTemplates: Map<String, String> = emptyMap(),
 ) {
     val isTapAction: Boolean get() = act == RuleAct.TAP || act == RuleAct.NOTIFY_AND_TAP
     val hasSceneGate: Boolean get() = sceneTemplateFile.isNotBlank()
@@ -149,6 +200,9 @@ data class ScreenRule(
     fun describe(): String = when (act) {
         RuleAct.NOTIFY -> "仅提醒「${notifyText.ifBlank { displayName }}」"
         RuleAct.NOTHING -> if (templateFiles.isNotEmpty()) "看模板图" else "只看不点"
+        RuleAct.SKIP_STAGE -> "命中跳出当前合集"
+        RuleAct.READ_COUNTDOWN -> "识别剩余倒计时（不点击）"
+        RuleAct.SWIPE -> "${scrollDir.label} · ${scrollStrength.label}"
         RuleAct.TAP, RuleAct.NOTIFY_AND_TAP -> {
             val prefix = if (act == RuleAct.NOTIFY_AND_TAP) "通知并" else ""
             val base = when {
@@ -167,7 +221,10 @@ data class ScreenRule(
                 }
                 if (rotateTemplates && templateFiles.size > 1) append(" · 轮换${templateFiles.size}图")
                 if (chain.isNotEmpty()) append(" · 串联+${chain.size}步")
-                if (scrollToFind && targetText.isNotBlank()) append(" · 自动上滑")
+                if (scrollToFind) append(" · ${scrollStrength.label}查找")
+                if (optionalStep) append(" · 可选")
+                if (bindRole.startsWith("craft:")) append(" · 方案:${bindRole.removePrefix("craft:")}")
+                else if (bindRole == "no_material") append(" · 缺材料")
                 if (maxTries > 0 && repeatMode == StepRepeatMode.TIMES && repeatCount <= 1) append(" · 最多${maxTries}次")
             }
             base + extra
@@ -203,6 +260,11 @@ data class RuleScore(
      * 真正要“点第几个”由规则里的 imageIndex 决定。
      */
     val points: List<Pair<Float, Float>> = emptyList(),
+    /** 命中目标的归一化外框（-1 表示未提供） */
+    val hitBoxLeft: Float = -1f,
+    val hitBoxTop: Float = -1f,
+    val hitBoxRight: Float = -1f,
+    val hitBoxBottom: Float = -1f,
 ) {
     /** 达到规则要求的命中比例，算是真的到了这个界面 */
     val matched: Boolean
@@ -230,7 +292,44 @@ object Matcher {
         lines: List<OcrEngine.Line>,
         base: Float,
         template: TemplateHit? = null,
+        rawLines: List<OcrEngine.Line> = lines,
     ): RuleScore {
+        // 排除词短路：画面中出现任一排除词（例如活动公告遮挡），直接判为未命中
+        val excludes = rule.excludeText.filter { it.isNotBlank() }
+        if (excludes.isNotEmpty() && (lines.isNotEmpty() || rawLines.isNotEmpty())) {
+            for (ex in excludes) {
+                val need = Similarity.threshold(rule.threshold.takeIf { it > 0f } ?: base, ex)
+                val pool = if (ex.any { it.isDigit() }) rawLines else lines
+                if (pool.any { Similarity.best(ex, it.text) >= need }) {
+                    return RuleScore(rule, 0f, 0f, 0, rule.screenText.size.coerceAtLeast(1), 0f, null, null)
+                }
+            }
+        }
+
+        val cleanTargetPool = if (rule.useTargetRoi) {
+            lines.filter {
+                it.nx in rule.targetRoiLeft..rule.targetRoiRight &&
+                    it.ny in rule.targetRoiTop..rule.targetRoiBottom
+            }
+        } else {
+            lines
+        }
+        val rawTargetPool = if (rule.useTargetRoi) {
+            rawLines.filter {
+                it.nx in rule.targetRoiLeft..rule.targetRoiRight &&
+                    it.ny in rule.targetRoiTop..rule.targetRoiBottom
+            }
+        } else {
+            rawLines
+        }
+
+        fun findTarget(targetText: String): OcrEngine.Line? {
+            if (targetText.isBlank()) return null
+            // 目标词优先在保留数字的原始 OCR 行里找（防止 "7.62x51mm M62" / "H09 防暴头盔" 数字被剔除后永远失配）
+            return Similarity.find(targetText, rawTargetPool, base)?.first
+                ?: Similarity.find(targetText, cleanTargetPool, base)?.first
+        }
+
         // 有模板图并且这次真的拿图去比了：模板命中就说了算，不再被 OCR 漏字拖累。
         // 但有字、模板又没命中时，仍回退到 OCR——不能因为传了张图就把词废掉。
         val hasWords = rule.screenText.any { it.isNotBlank() }
@@ -250,19 +349,15 @@ object Matcher {
             val target = when {
                 !rule.isTapAction -> null
                 rule.fixedNx >= 0f -> anchor
-                rule.targetText.isNotBlank() -> Similarity.find(rule.targetText, lines, base)?.first ?: anchor
+                rule.targetText.isNotBlank() -> findTarget(rule.targetText) ?: anchor
                 else -> anchor
             }
+            val fw = template.frameWidth.toFloat()
+            val fh = template.frameHeight.toFloat()
+            val hasBox = fw > 0f && fh > 0f && template.bestRight > template.bestLeft && template.bestBottom > template.bestTop
             return RuleScore(
                 rule = rule,
-                // 以前没命中时把分数砍半（0.81 → 0.405），本意是「没到阈值就该垫底」，
-                // 但 OCR 规则的分数是 coverage*0.8+avg*0.2，压根没砍过，两种规则的分数
-                // 放在同一张榜上比较时图片规则永远吃亏，「最像的规则」会指错。
-                // 达不到阈值这件事由下面的 coverage 表达（matched 看 coverage），
-                // 分数就该老实反映相似度。
                 score = template.score.coerceIn(0f, 1f),
-                // 拿真实模板分当覆盖率（不是硬写 1f），但「算不算命中」只看模板自己的
-                // 阈值，见 RuleScore.matched —— 不能再让 OCR 的 minCoverage 卡图片规则。
                 coverage = if (matched) template.score.coerceIn(0f, 1f) else 0f,
                 hitWords = if (matched) 1 else 0,
                 totalWords = 1,
@@ -270,6 +365,10 @@ object Matcher {
                 anchor = anchor,
                 target = target,
                 points = template.points,
+                hitBoxLeft = if (hasBox) (template.bestLeft / fw).coerceIn(0f, 1f) else -1f,
+                hitBoxTop = if (hasBox) (template.bestTop / fh).coerceIn(0f, 1f) else -1f,
+                hitBoxRight = if (hasBox) (template.bestRight / fw).coerceIn(0f, 1f) else -1f,
+                hitBoxBottom = if (hasBox) (template.bestBottom / fh).coerceIn(0f, 1f) else -1f,
             )
         }
 
@@ -285,9 +384,10 @@ object Matcher {
 
         for (word in words) {
             val need = Similarity.threshold(rule.threshold.takeIf { it > 0f } ?: base, word)
+            val wordPool = if (word.any { it.isDigit() }) rawLines else lines
             var best = 0f
             var bestLine: OcrEngine.Line? = null
-            for (line in lines) {
+            for (line in wordPool) {
                 val s = Similarity.best(word, line.text)
                 if (s > best) {
                     best = s
@@ -311,7 +411,7 @@ object Matcher {
             !rule.isTapAction -> null
             rule.fixedNx >= 0f -> anchor
             rule.targetText.isBlank() -> null
-            else -> Similarity.find(rule.targetText, lines, base)?.first
+            else -> findTarget(rule.targetText)
         }
         return RuleScore(rule, score, coverage, hitWords, n, avg, anchor, target)
     }
@@ -322,9 +422,10 @@ object Matcher {
         lines: List<OcrEngine.Line>,
         base: Float,
         templates: Map<String, TemplateHit> = emptyMap(),
+        rawLines: List<OcrEngine.Line> = lines,
     ): List<RuleScore> =
         rules.filter { it.enabled }
-            .map { score(it, lines, base, templates[it.id]) }
+            .map { score(it, lines, base, templates[it.id], rawLines) }
             .sortedByDescending { it.score }
 
     /** 只要命中的，最高的排前面 */
@@ -333,7 +434,8 @@ object Matcher {
         lines: List<OcrEngine.Line>,
         base: Float,
         templates: Map<String, TemplateHit> = emptyMap(),
-    ): List<RuleScore> = rank(rules, lines, base, templates).filter { it.matched }
+        rawLines: List<OcrEngine.Line> = lines,
+    ): List<RuleScore> = rank(rules, lines, base, templates, rawLines).filter { it.matched }
 
     /** 最高分那条（不管命中没命中），调试界面用来显示「最像第几步」 */
     fun top(
@@ -341,5 +443,6 @@ object Matcher {
         lines: List<OcrEngine.Line>,
         base: Float,
         templates: Map<String, TemplateHit> = emptyMap(),
-    ): RuleScore? = rank(rules, lines, base, templates).firstOrNull()
+        rawLines: List<OcrEngine.Line> = lines,
+    ): RuleScore? = rank(rules, lines, base, templates, rawLines).firstOrNull()
 }

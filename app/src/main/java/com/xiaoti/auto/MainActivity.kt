@@ -11,15 +11,18 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,31 +42,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.zIndex
 import com.xiaoti.auto.analyze.Analyzer
 import com.xiaoti.auto.automation.AutomationRunner
+import com.xiaoti.auto.automation.HarvestScheduler
 import com.xiaoti.auto.automation.RunLog
-import com.xiaoti.auto.automation.TeachRecorder
 import com.xiaoti.auto.rules.AppProfile
 import com.xiaoti.auto.rules.AppStore
-import com.xiaoti.auto.rules.ProgressStore
-import com.xiaoti.auto.rules.RunTargetStore
+import com.xiaoti.auto.rules.SingleAppPack
 import com.xiaoti.auto.rules.TemplateMatcher
 import com.xiaoti.auto.settings.AppSettings
+import com.xiaoti.auto.settings.PrefsCompat
 import com.xiaoti.auto.shizuku.ShizukuGate
-import com.xiaoti.auto.ui.AppPickerDialog
 import com.xiaoti.auto.ui.LogPage
 import com.xiaoti.auto.ui.LspBottomBar
 import com.xiaoti.auto.ui.LspNavItem
 import com.xiaoti.auto.ui.LspTheme
 import com.xiaoti.auto.ui.LspThemeProvider
 import com.xiaoti.auto.ui.OverlayPanel
-import com.xiaoti.auto.ui.RulesNav
-import com.xiaoti.auto.ui.RulesPage
 import com.xiaoti.auto.ui.RunPage
 import com.xiaoti.auto.ui.SettingsPage
-import com.xiaoti.auto.ui.TeachReviewDialog
-import com.xiaoti.auto.ui.loadAppsForPicker
 import com.xiaoti.auto.virtual.VirtualDisplayConfig
 import com.xiaoti.auto.virtual.VirtualScreenClient
-import com.xiaoti.auto.vision.CaptureBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -99,30 +96,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** 对标 LSPosed 4-Tab 清晰结构：首页 / 步骤 / 日志 / 设置；实验室与诊断收进设置 → 开发者选项 */
+/** 极简 3-Tab 导航：启动 / 日志 / 设置 */
 private enum class Tab(val label: String, val icon: ImageVector) {
-    HOME("首页", Icons.Filled.Home),
-    TASKS("步骤", Icons.Filled.List),
+    HOME("启动", Icons.Filled.PlayArrow),
     LOGS("日志", Icons.Filled.Info),
     SETTINGS("设置", Icons.Filled.Settings),
 }
-
-private val RulesNavSaver: Saver<RulesNav, Any> = listSaver(
-    save = { nav ->
-        when (nav) {
-            is RulesNav.Apps -> listOf("apps")
-            is RulesNav.Rules -> listOf("rules", nav.packageName)
-        }
-    },
-    restore = { back ->
-        @Suppress("UNCHECKED_CAST")
-        val list = back as List<String>
-        when (list.firstOrNull()) {
-            "rules" -> RulesNav.Rules(list.getOrElse(1) { "" })
-            else -> RulesNav.Apps
-        }
-    },
-)
 
 @Composable
 private fun AppRoot() {
@@ -136,7 +115,11 @@ private fun AppRoot() {
     val controller = remember(miuixMode) { ThemeController(miuixMode) }
 
     MiuixTheme(controller = controller) {
-        LspThemeProvider(style = settings.uiStyle, themeMode = settings.themeMode) {
+        LspThemeProvider(
+            style = settings.uiStyle,
+            themeMode = settings.themeMode,
+            accentColor = settings.accentColor,
+        ) {
             App(
                 settings = settings,
                 onSettingsUpdated = { next ->
@@ -161,8 +144,6 @@ private fun App(
 
     val shizuku by ShizukuGate.status.collectAsState()
     val screen by VirtualScreenClient.state.collectAsState()
-    val appsVersion by CaptureBridge.appsVersion.collectAsState()
-    val teachState by TeachRecorder.state.collectAsState()
 
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var visitedTabs by remember { mutableStateOf(setOf(Tab.HOME)) }
@@ -171,22 +152,88 @@ private fun App(
     }
 
     var apps by remember { mutableStateOf(AppStore.loadAll(context)) }
-    LaunchedEffect(appsVersion) {
-        if (appsVersion > 0) {
-            apps = withContext(Dispatchers.IO) { AppStore.loadAll(context) }
+
+    // 启动时按内置底包版本号自动无感同步最新规则（升级 APK 无需手动恢复）
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val prefs = PrefsCompat.open(context, "xiaoti_settings", "settings")
+            val appliedVer = prefs.getInt("builtin_pack_ver", 0)
+            val all = AppStore.loadAll(context)
+            val dfm = all.firstOrNull { it.packageName == DFM_PACKAGE }
+            if (dfm == null || dfm.stepTotal == 0 || appliedVer < BUILTIN_PACK_VERSION) {
+                val builtIn = SingleAppPack.importFromAssets(context).getOrNull()?.profile
+                val profileToSave = builtIn ?: AppProfile(packageName = DFM_PACKAGE, appName = "三角洲行动")
+                prefs.edit().putInt("builtin_pack_ver", BUILTIN_PACK_VERSION).apply()
+                AppStore.upsert(context, profileToSave)
+            } else {
+                all
+            }
         }
     }
 
-    var activePkg by rememberSaveable {
-        val saved = RunTargetStore.load(context)
-        mutableStateOf(
-            if (apps.any { it.packageName == saved }) saved
-            else apps.firstOrNull()?.packageName.orEmpty(),
-        )
+    var catchUpCountdown by remember { mutableStateOf(0) }
+    val catchUpScope = androidx.compose.runtime.rememberCoroutineScope()
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+
+    fun checkCatchUp() {
+        if (catchUpCountdown <= 0 && HarvestScheduler.isOverdueNeedCatchUp(context)) {
+            catchUpCountdown = 5
+        }
     }
-    var rulesNav by rememberSaveable(stateSaver = RulesNavSaver) { mutableStateOf<RulesNav>(RulesNav.Apps) }
+
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: android.content.Context?, intent: android.content.Intent?) {
+                if (intent?.action == android.content.Intent.ACTION_USER_PRESENT) checkCatchUp()
+            }
+        }
+        val filter = android.content.IntentFilter(android.content.Intent.ACTION_USER_PRESENT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, ev ->
+            if (ev == androidx.lifecycle.Lifecycle.Event.ON_RESUME) checkCatchUp()
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+            lifecycleOwner.lifecycle.removeObserver(obs)
+        }
+    }
+
+    LaunchedEffect(catchUpCountdown) {
+        if (catchUpCountdown > 0) {
+            delay(1000)
+            if (catchUpCountdown == 1) {
+                catchUpCountdown = 0
+                HarvestScheduler.clearOverdue(context)
+                val target = apps.firstOrNull { it.packageName == DFM_PACKAGE } ?: apps.firstOrNull()
+                if (target != null && ShizukuGate.status.value.hasShellPower) {
+                    if (!VirtualScreenClient.state.value.connected) VirtualScreenClient.bind()
+                    delay(400)
+                    val cfg = VirtualDisplayConfig.load(context)
+                    if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
+                        VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
+                        delay(800)
+                    }
+                    VirtualScreenClient.launchPackage(target.packageName)
+                    delay(700)
+                    AutomationRunner.start(catchUpScope, target.copy(threshold = settings.threshold), context, settings.frameTimeout, settings.maxRetry)
+                }
+            } else {
+                catchUpCountdown--
+            }
+        }
+    }
+
+    var replayOnboarding by rememberSaveable { mutableStateOf(false) }
+    var replayDisclaimer by rememberSaveable { mutableStateOf(false) }
     var showPreview by rememberSaveable { mutableStateOf(false) }
-    var pickingApp by rememberSaveable { mutableStateOf(false) }
+
+    val showDisclaimer = !settings.disclaimerAccepted || replayDisclaimer
+    val showOnboarding = !showDisclaimer && (!settings.onboardingDone || replayOnboarding)
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) { RunLog.init(context, settings.runLog) }
@@ -195,174 +242,128 @@ private fun App(
         }
     }
 
-    val ready = screen.connected && screen.displayId >= 0
-    val current: AppProfile? = apps.firstOrNull { it.packageName == activePkg } ?: apps.firstOrNull()
+    val current: AppProfile? = apps.firstOrNull { it.packageName == DFM_PACKAGE } ?: apps.firstOrNull()
     val tabs = Tab.entries
 
     fun saveApp(profile: AppProfile) {
-        val keep = activePkg.isNotBlank() && apps.any { it.packageName == activePkg }
         apps = AppStore.upsert(context, profile)
-        if (!keep) activePkg = profile.packageName
-    }
-
-    fun selectApp(pkg: String) {
-        if (pkg == activePkg) return
-        if (apps.none { it.packageName == pkg }) return
-        if (AutomationRunner.isRunning()) return
-        AutomationRunner.reset()
-        activePkg = pkg
-    }
-
-    fun deleteApp(pkg: String) {
-        apps.firstOrNull { it.packageName == pkg }?.tasks
-            ?.flatMap { it.rules }
-            ?.forEach {
-                com.xiaoti.auto.rules.TemplateStore.delete(context, it.id)
-                TemplateMatcher.invalidate(it.id)
-            }
-        apps = AppStore.remove(context, pkg)
-        ProgressStore.clear(context, pkg)
-        if (activePkg == pkg) activePkg = apps.firstOrNull()?.packageName.orEmpty()
+        AutomationRunner.updateProfile(profile)
     }
 
     LaunchedEffect(shizuku.state) {
         if (shizuku.state == ShizukuGate.State.READY) {
-            // 仅连接后台服务，不自动创建空副屏；实际运行或点击快捷工具时再按需创建
             VirtualScreenClient.bind()
         }
     }
 
-    LaunchedEffect(activePkg) {
-        if (activePkg.isNotBlank()) RunTargetStore.save(context, activePkg)
-    }
-
-    BackHandler(enabled = tab != Tab.HOME || rulesNav != RulesNav.Apps) {
-        when {
-            tab == Tab.TASKS && rulesNav is RulesNav.Rules -> rulesNav = RulesNav.Apps
-            tab != Tab.HOME -> tab = Tab.HOME
-            else -> rulesNav = RulesNav.Apps
-        }
+    BackHandler(enabled = tab != Tab.HOME) {
+        tab = Tab.HOME
     }
 
     Box(modifier = Modifier.fillMaxSize().background(c.background)) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                KeepAliveTabSlot(active = tab == Tab.HOME, mounted = Tab.HOME in visitedTabs) {
-                    val analysis by Analyzer.state.collectAsState()
-                    val auto by AutomationRunner.state.collectAsState()
-                    RunPage(
-                        modifier = Modifier.fillMaxSize().statusBarsPadding(),
-                        shizuku = shizuku,
-                        screen = screen,
-                        analysis = analysis,
-                        auto = auto,
-                        profile = current,
-                        settings = settings,
-                        onSettingsChange = onSettingsUpdated,
-                        onEditRules = { rulesNav = RulesNav.Apps; tab = Tab.TASKS },
-                        onOpenSettings = { tab = Tab.SETTINGS },
-                        showPreview = showPreview,
-                        onShowPreviewChange = { showPreview = it },
-                        apps = apps,
-                        onSelectApp = { selectApp(it) },
-                        onManageApp = { pkg -> rulesNav = RulesNav.Rules(pkg); tab = Tab.TASKS },
-                    )
-                }
-
-                KeepAliveTabSlot(active = tab == Tab.TASKS, mounted = Tab.TASKS in visitedTabs) {
-                    val analysis by Analyzer.state.collectAsState()
-                    val auto by AutomationRunner.state.collectAsState()
-                    RulesPage(
-                        modifier = Modifier.fillMaxSize().statusBarsPadding(),
-                        apps = apps,
-                        nav = rulesNav,
-                        onNav = { rulesNav = it },
-                        auto = auto,
-                        analysis = analysis,
-                        globalThreshold = settings.threshold,
-                        debugMode = settings.debugMode,
-                        onChange = { saveApp(it) },
-                        onDelete = { deleteApp(it) },
-                        onAddApp = { pickingApp = true },
-                    )
-                }
-
-                KeepAliveTabSlot(active = tab == Tab.LOGS, mounted = Tab.LOGS in visitedTabs) {
-                    LogPage(
-                        modifier = Modifier.fillMaxSize().statusBarsPadding(),
-                        enabled = settings.runLog,
-                    )
-                }
-
-                KeepAliveTabSlot(active = tab == Tab.SETTINGS, mounted = Tab.SETTINGS in visitedTabs) {
-                    SettingsPage(
-                        modifier = Modifier.fillMaxSize().statusBarsPadding(),
-                        settings = settings,
-                        onSettingsChange = onSettingsUpdated,
-                        shizuku = shizuku,
-                        apps = apps,
-                        onImportApps = { imported ->
-                            if (imported.isNotEmpty()) {
-                                val merged = apps.toMutableList()
-                                imported.forEach { p ->
-                                    val i = merged.indexOfFirst { it.packageName == p.packageName }
-                                    if (i >= 0) merged[i] = p else merged.add(p)
-                                }
-                                apps = AppStore.saveAndReturn(context, merged)
-                                if (activePkg.isBlank()) activePkg = imported.first().packageName
-                            }
-                        },
-                    )
-                }
-            }
-
-            LspBottomBar(
-                items = tabs.map { LspNavItem(it.label, it.icon) },
-                selectedIndex = tab.ordinal,
-                onSelect = { tab = tabs[it] },
-            )
-        }
-    }
-
-    if (teachState.mode == TeachRecorder.Mode.REVIEWING) {
-        TeachReviewDialog(
-            state = teachState,
-            apps = apps,
-            activePkg = activePkg,
-            onSaved = { pkg ->
-                apps = AppStore.loadAll(context)
-                rulesNav = RulesNav.Rules(pkg)
-                tab = Tab.TASKS
-            },
-            onDismiss = { TeachRecorder.cancel() },
-        )
-    }
-
-    if (pickingApp) {
-        var pool by remember { mutableStateOf<List<com.xiaoti.auto.ui.AppEntry>>(emptyList()) }
-        var loaded by remember { mutableStateOf(false) }
-        LaunchedEffect(Unit) {
-            pool = loadAppsForPicker(context)
-            loaded = true
-        }
-        if (loaded) {
-            AppPickerDialog(
-                apps = pool,
-                onDismiss = { pickingApp = false },
-                onPick = { entry ->
-                    pickingApp = false
-                    val existing = apps.firstOrNull { it.packageName == entry.packageName }
-                    if (existing != null) {
-                        if (existing.appName != entry.label && entry.label.isNotBlank()) {
-                            saveApp(existing.copy(appName = entry.label))
-                        }
-                    } else {
-                        saveApp(AppProfile(packageName = entry.packageName, appName = entry.label))
+        run {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    KeepAliveTabSlot(active = tab == Tab.HOME, mounted = Tab.HOME in visitedTabs, index = Tab.HOME.ordinal, selectedIndex = tab.ordinal) {
+                        val analysis by Analyzer.state.collectAsState()
+                        val auto by AutomationRunner.state.collectAsState()
+                        RunPage(
+                            modifier = Modifier.fillMaxSize().statusBarsPadding(),
+                            shizuku = shizuku,
+                            screen = screen,
+                            analysis = analysis,
+                            auto = auto,
+                            profile = current,
+                            settings = settings,
+                            onSettingsChange = onSettingsUpdated,
+                            onOpenSettings = { tab = Tab.SETTINGS },
+                            showPreview = showPreview,
+                            onShowPreviewChange = { showPreview = it },
+                        )
                     }
-                    rulesNav = RulesNav.Rules(entry.packageName)
+
+                    KeepAliveTabSlot(active = tab == Tab.LOGS, mounted = Tab.LOGS in visitedTabs, index = Tab.LOGS.ordinal, selectedIndex = tab.ordinal) {
+                        LogPage(
+                            modifier = Modifier.fillMaxSize().statusBarsPadding(),
+                            enabled = settings.runLog,
+                        )
+                    }
+
+                    KeepAliveTabSlot(active = tab == Tab.SETTINGS, mounted = Tab.SETTINGS in visitedTabs, index = Tab.SETTINGS.ordinal, selectedIndex = tab.ordinal) {
+                        SettingsPage(
+                            modifier = Modifier.fillMaxSize().statusBarsPadding(),
+                            settings = settings,
+                            onSettingsChange = onSettingsUpdated,
+                            shizuku = shizuku,
+                            profile = current,
+                            onOpenOnboarding = { replayOnboarding = true },
+                            onOpenDisclaimer = { replayDisclaimer = true },
+                            onProfileUpdated = { updated ->
+                                saveApp(updated)
+                            },
+                        )
+                    }
+                }
+
+                LspBottomBar(
+                    items = tabs.map { LspNavItem(it.label, it.icon) },
+                    selectedIndex = tab.ordinal,
+                    onSelect = { tab = tabs[it] },
+                )
+            }
+        }
+
+        // 新手引导与风险告知：以覆盖层形式滑入/淡出，切换时有连贯过渡
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showOnboarding,
+            enter = fadeIn(tween(260)) + slideInHorizontally(tween(300)) { it / 4 },
+            exit = fadeOut(tween(240)) + slideOutHorizontally(tween(280)) { -it / 4 },
+            modifier = Modifier.zIndex(5f),
+        ) {
+            com.xiaoti.auto.ui.OnboardingScreen(
+                shizuku = shizuku,
+                settings = settings,
+                onSettingsChange = onSettingsUpdated,
+                onFinish = {
+                    replayOnboarding = false
+                    if (!settings.onboardingDone) onSettingsUpdated(settings.copy(onboardingDone = true))
                 },
             )
         }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showDisclaimer,
+            enter = fadeIn(tween(260)),
+            exit = fadeOut(tween(260)) + slideOutHorizontally(tween(300)) { -it / 4 },
+            modifier = Modifier.zIndex(6f),
+        ) {
+            com.xiaoti.auto.ui.DisclaimerScreen(
+                onAccept = {
+                    replayDisclaimer = false
+                    if (!settings.disclaimerAccepted) onSettingsUpdated(settings.copy(disclaimerAccepted = true))
+                },
+                onDecline = {
+                    if (replayDisclaimer) replayDisclaimer = false
+                    else (context as? ComponentActivity)?.finish()
+                },
+            )
+        }
+    }
+
+    if (catchUpCountdown > 0) {
+        com.xiaoti.auto.ui.LspConfirmDialog(
+            title = "检测到漏跑的定时收菜",
+            message = "刚才可能因锁屏未能按时启动收菜，将在 $catchUpCountdown 秒后自动在副屏补跑。",
+            confirmText = "立即开始",
+            cancelText = "取消本次",
+            onConfirm = {
+                catchUpCountdown = 1
+            },
+            onDismiss = {
+                catchUpCountdown = 0
+                HarvestScheduler.clearOverdue(context)
+                HarvestScheduler.scheduleNext(context, settings)
+            },
+        )
     }
 }
 
@@ -370,13 +371,25 @@ private fun App(
 private fun KeepAliveTabSlot(
     active: Boolean,
     mounted: Boolean,
+    index: Int = 0,
+    selectedIndex: Int = 0,
     content: @Composable () -> Unit,
 ) {
     if (!mounted) return
     val alpha by animateFloatAsState(
         targetValue = if (active) 1f else 0f,
-        animationSpec = tween(durationMillis = 150),
+        animationSpec = tween(durationMillis = 240),
         label = "tabAlpha",
+    )
+    // 切 Tab 时按方向轻微横移：往右的 Tab 从右侧滑入，往左的从左侧滑入
+    val offsetFraction by animateFloatAsState(
+        targetValue = when {
+            active -> 0f
+            index < selectedIndex -> -0.08f
+            else -> 0.08f
+        },
+        animationSpec = tween(durationMillis = 260),
+        label = "tabOffset",
     )
     Box(
         modifier = Modifier
@@ -391,8 +404,14 @@ private fun KeepAliveTabSlot(
                     }
                 }
             }
-            .graphicsLayer { this.alpha = alpha },
+            .graphicsLayer {
+                this.alpha = alpha
+                translationX = size.width * offsetFraction
+            },
     ) {
         content()
     }
 }
+
+private const val DFM_PACKAGE = "com.tencent.tmgp.dfm"
+private const val BUILTIN_PACK_VERSION = 304

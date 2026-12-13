@@ -26,6 +26,7 @@ object RunLog {
         FRAME("抓帧"),
         OCR("识别"),
         MATCH("匹配"),
+        SCROLL("滚动"),
         ACT("动作"),
         TASK("任务"),
     }
@@ -39,13 +40,9 @@ object RunLog {
         val text: String = "",
         /** < 0 表示这条没有分数 */
         val score: Float = -1f,
-        /**
-         * 全局自增序号。为什么需要它：logs 页 LazyColumn 的 key 必须唯一，
-         * 而 at 只有毫秒精度，一帧里记 OCR + 3 条 MATCH 很容易撞同一毫秒，
-         * 撞了就是一个 IllegalArgumentException 直接崩。
-         * 老日志文件里没有这个字段，读回来时按行号补一个负数，保证既唯一又排在下面。
-         */
         val seq: Long = 0,
+        /** 未知位置报错现场截图路径（空表示无截图） */
+        val imagePath: String = "",
     )
 
     private const val MAX_ENTRIES = 400
@@ -114,12 +111,13 @@ object RunLog {
         ruleId: String = "",
         text: String = "",
         score: Float = -1f,
+        imagePath: String = "",
     ) {
         if (!enabled) return
         val e: Entry
         synchronized(lock) {
             seqCounter++
-            e = Entry(System.currentTimeMillis(), kind, taskId, ruleId, text.replace("\n", " ⏎ "), score, seqCounter)
+            e = Entry(System.currentTimeMillis(), kind, taskId, ruleId, text.replace("\n", " ⏎ "), score, seqCounter, imagePath)
             _entries.value = (listOf(e) + _entries.value).take(MAX_ENTRIES)
         }
         writeFile(e)
@@ -149,6 +147,7 @@ object RunLog {
         io.execute {
             runCatching { file()?.delete() }
             runCatching { file()?.createNewFile() }
+            appContext?.let { ErrorSnapshotStore.clear(it) }
         }
         record(Kind.SYS, text = "日志已清空")
     }
@@ -183,9 +182,25 @@ object RunLog {
      * ⚠️ text 里可能有换行，写入前已经替换成「 ⏎ 」，所以按 "|" 切是安全的。
      */
     private fun fileLine(e: Entry): String =
-        "1|${e.at}|${e.seq}|${e.kind.name}|${e.taskId}|${e.ruleId}|${e.score}|${e.text}"
+        "2|${e.at}|${e.seq}|${e.kind.name}|${e.taskId}|${e.ruleId}|${e.score}|${e.imagePath}|${e.text}"
 
     private fun parseFileLine(line: String): Entry? {
+        if (line.startsWith("2|")) {
+            val p = line.split("|", limit = 9)
+            if (p.size != 9) return null
+            return runCatching {
+                Entry(
+                    at = p[1].toLong(),
+                    seq = p[2].toLong(),
+                    kind = Kind.valueOf(p[3]),
+                    taskId = p[4],
+                    ruleId = p[5],
+                    score = p[6].toFloat(),
+                    imagePath = p[7],
+                    text = p[8],
+                )
+            }.getOrNull()
+        }
         if (!line.startsWith("1|")) return null
         val p = line.split("|", limit = 8)
         // 8 段 = 新格式；7 段 = 老格式（没有 seq），两种都认，否则升级后历史日志全丢。
