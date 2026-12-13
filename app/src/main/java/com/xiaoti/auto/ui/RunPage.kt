@@ -137,10 +137,14 @@ fun RunPage(
         }
     }
 
-    LaunchedEffect(auto.running) {
+    LaunchedEffect(auto.running, ready) {
         if (auto.running) {
             sessionActive = true
         } else {
+            if (!ready) {
+                sessionActive = false
+                onShowPreviewChange(false)
+            }
             // 运行结束后同步自动识别到的制造台真实等级（Lv.1~3）到首页显示
             val latest = AppSettings.load(context)
             if (latest.dfmStations != settings.dfmStations) {

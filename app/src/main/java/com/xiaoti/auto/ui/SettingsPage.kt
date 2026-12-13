@@ -455,6 +455,14 @@ private fun RootSettings(
             checked = settings.killOnClose,
             onCheckedChange = { onSettingsChange(settings.copy(killOnClose = it)) },
         )
+        LspDivider(indentStart = 64.dp)
+        LspSwitchRow(
+            title = "任务完成后自动关闭副屏",
+            summary = "本轮收菜与续造全部完成后自动销毁副屏并结束后台游戏，省电不占资源",
+            icon = Icons.Filled.Lock,
+            checked = settings.autoCloseDisplayOnFinish,
+            onCheckedChange = { onSettingsChange(settings.copy(autoCloseDisplayOnFinish = it)) },
+        )
     }
 
     // ── 分组 3：悬浮窗与截屏 ──

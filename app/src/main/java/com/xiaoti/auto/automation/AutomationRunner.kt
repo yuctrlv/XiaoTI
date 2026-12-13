@@ -481,6 +481,26 @@ object AutomationRunner {
         )
         Log.i(TAG, if (fatalStopDetail.isBlank()) "✅ $doneMsg" else doneMsg)
         RunLog.record(RunLog.Kind.TASK, taskId = profileRef.packageName, text = doneMsg)
+
+        // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
+        if (fatalStopDetail.isBlank() && !unattendedRunFlag) {
+            val endSettings = appContext?.let { AppSettings.load(it) }
+            if (endSettings?.autoCloseDisplayOnFinish == true) {
+                if (endSettings.panel == AppSettings.Panel.OVERLAY) {
+                    com.xiaoti.auto.ui.OverlayPanel.hide()
+                }
+                val pkg = profileRef.packageName
+                runCatching {
+                    if (endSettings.killOnClose && pkg.isNotBlank()) {
+                        VirtualScreenClient.destroyDisplayAndStop(pkg)
+                    } else {
+                        VirtualScreenClient.destroyDisplay()
+                    }
+                }
+                Log.i(TAG, "🧹 任务已完成，已自动关闭虚拟副屏")
+                RunLog.record(RunLog.Kind.TASK, taskId = pkg, text = "🧹 任务已完成，已自动关闭虚拟副屏")
+            }
+        }
     }
 
     private suspend fun CoroutineScope.runTask(
