@@ -67,7 +67,6 @@ import com.xiaoti.auto.R
 import com.xiaoti.auto.automation.AutomationRunner
 import com.xiaoti.auto.automation.HarvestScheduler
 import com.xiaoti.auto.rules.AppProfile
-import com.xiaoti.auto.rules.ProgressStore
 import com.xiaoti.auto.rules.SingleAppPack
 import com.xiaoti.auto.settings.AppSettings
 import com.xiaoti.auto.shizuku.ShizukuGate
@@ -92,7 +91,7 @@ private enum class SPage(val title: String) {
  * 1. 外观与界面（Material You / 澎湃极简风切换 + 深浅色）
  * 2. 运行与副屏（统一识别阈值、重试/超时、竖横屏安全 DPI）
  * 3. 悬浮窗与截屏（三档显示模式 + 默认截屏目标）
- * 4. 备份与数据（导出、覆盖预览二次确认导入、重置执行进度二次确认）
+ * 4. 备份与数据（导出、覆盖预览二次确认导入）
  * 5. 开发者选项（默认关闭；开启后才出现「识图实验室」和「高级设备诊断」）
  * 6. 关于（权限状态与版本）
  */
@@ -111,7 +110,6 @@ fun SettingsPage(
     val scope = rememberCoroutineScope()
     var page by remember { mutableStateOf(SPage.ROOT) }
     var toast by remember { mutableStateOf("") }
-    var confirmResetProgress by remember { mutableStateOf(false) }
     var confirmRestoreBuiltin by remember { mutableStateOf(false) }
     var display by remember { mutableStateOf(VirtualDisplayConfig.load(context)) }
 
@@ -176,7 +174,6 @@ fun SettingsPage(
                             if (profile != null) exportZipLauncher.launch("XiaoTi_三角洲行动.zip")
                         },
                         onRestoreBuiltin = { confirmRestoreBuiltin = true },
-                        onClearProgress = { confirmResetProgress = true },
                     )
 
                     SPage.RUN -> {
@@ -232,20 +229,6 @@ fun SettingsPage(
             onDismiss = { confirmRestoreBuiltin = false },
         )
     }
-
-    if (confirmResetProgress) {
-        LspConfirmDialog(
-            title = "重置执行进度？",
-            message = "会清掉「上次跑到第几步」断点记录与滚动页码记忆，下次从第 1 步重新开始。步骤规则本身不会被删除。",
-            confirmText = "确认重置",
-            onConfirm = {
-                confirmResetProgress = false
-                profile?.let { ProgressStore.clear(context, it.packageName) }
-                toast = "已重置执行进度"
-            },
-            onDismiss = { confirmResetProgress = false },
-        )
-    }
 }
 
 @Composable
@@ -263,7 +246,6 @@ private fun RootSettings(
     onImportZip: () -> Unit,
     onExportZip: () -> Unit,
     onRestoreBuiltin: () -> Unit,
-    onClearProgress: () -> Unit,
 ) {
     val c = LspTheme.colors
     val canOverlay = rememberOverlayPermission()
@@ -569,13 +551,6 @@ private fun RootSettings(
             summary = "重新释放小替内置的《三角洲行动》默认规则与模板图",
             icon = Icons.Filled.Refresh,
             onClick = onRestoreBuiltin,
-        )
-        LspDivider(indentStart = 64.dp)
-        LspPreferenceRow(
-            title = "重置执行进度",
-            summary = "仅清除断点进度与滚动位置记忆，不影响收菜配置",
-            icon = Icons.Filled.Refresh,
-            onClick = onClearProgress,
         )
     }
 

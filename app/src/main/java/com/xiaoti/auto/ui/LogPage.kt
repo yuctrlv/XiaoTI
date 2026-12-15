@@ -68,6 +68,7 @@ private enum class LogFilter(val label: String) {
     SYSTEM("系统"),
 }
 
+
 /**
  * 独立「日志」页（对标 LSPosed LogsFragment）：
  * - 分类 Tab（全部 / 识别 / 动作 / 系统）+ 关键词搜索

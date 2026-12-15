@@ -57,29 +57,22 @@ object AlertNotifier {
             .setContentIntent(pi)
             .build()
 
-        runCatching {
-            if (canPost(context)) {
-                NotificationManagerCompat.from(context).notify(ID, n)
-            }
-        }.onFailure { Log.w(TAG, "通知发不出去（可能没给权限）", it) }
-    }
-
-    /**
-     * 到底能不能发通知。
-     *
-     * 以前只判断了「API 33 以上才看 areNotificationsEnabled」，可 Android 13 起
-     * 发通知还要 POST_NOTIFICATIONS 这个运行时权限，没授权时 notify() 会直接抛
-     * SecurityException（lint 也报了 MissingPermission）。
-     * 现在两条都查：权限给了 + 通知总开关没被关，才发。
-     */
-    private fun canPost(context: Context): Boolean {
+        // 能不能发通知：Android 13 起要 POST_NOTIFICATIONS 运行时权限，
+        // 没授权时 notify() 会抛 SecurityException。权限检查和 notify 必须在同一个
+        // 方法里直接写，lint 的 MissingPermission 只认本方法内的 checkSelfPermission
+        // （以前藏在 canPost() 里它看不到，所以报错）；try/catch 再兜一层机型差异。
         if (Build.VERSION.SDK_INT >= 33) {
             val granted = ContextCompat.checkSelfPermission(
                 context, android.Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return false
+            if (!granted) return
         }
-        return NotificationManagerCompat.from(context).areNotificationsEnabled()
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+        try {
+            NotificationManagerCompat.from(context).notify(ID, n)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "通知发不出去（可能没给权限）", e)
+        }
     }
 
     fun clear(context: Context) {
@@ -88,7 +81,6 @@ object AlertNotifier {
     }
 
     private fun ensureChannel(context: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val mgr = context.getSystemService(NotificationManager::class.java) ?: return
         if (mgr.getNotificationChannel(CHANNEL) != null) return
         mgr.createNotificationChannel(

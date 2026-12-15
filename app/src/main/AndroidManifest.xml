@@ -14,6 +14,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- 精简软件包可见性：仅查询《三角洲行动》与 Shizuku，不扫描全机其他应用 -->
     <queries>
@@ -39,10 +40,14 @@
             </intent-filter>
         </activity>
 
-        <!-- 定时收菜闹钟广播与后台副屏执行服务 -->
+        <!-- 定时收菜闹钟广播与开机自动恢复 -->
         <receiver
             android:name=".automation.HarvestAlarmReceiver"
-            android:exported="false" />
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name=".automation.HarvestForegroundService"

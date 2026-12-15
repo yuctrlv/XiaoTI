@@ -2,6 +2,7 @@ package com.xiaoti.auto.settings
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 
 /**
  * 本地配置存储兼容层：首次升级时自动将早期版本的 SharedPreferences 迁移到新名称，
@@ -17,18 +18,18 @@ internal object PrefsCompat {
             val legacy = context.getSharedPreferences(LEGACY_PREFIX + legacySuffix, Context.MODE_PRIVATE)
             val entries = legacy.all
             if (entries.isNotEmpty()) {
-                val ed = prefs.edit()
-                for ((k, v) in entries) {
-                    when (v) {
-                        is String -> ed.putString(k, v)
-                        is Int -> ed.putInt(k, v)
-                        is Long -> ed.putLong(k, v)
-                        is Float -> ed.putFloat(k, v)
-                        is Boolean -> ed.putBoolean(k, v)
-                        is Set<*> -> ed.putStringSet(k, v.filterIsInstance<String>().toSet())
+                prefs.edit(commit = true) {
+                    for ((k, v) in entries) {
+                        when (v) {
+                            is String -> putString(k, v)
+                            is Int -> putInt(k, v)
+                            is Long -> putLong(k, v)
+                            is Float -> putFloat(k, v)
+                            is Boolean -> putBoolean(k, v)
+                            is Set<*> -> putStringSet(k, v.filterIsInstance<String>().toSet())
+                        }
                     }
                 }
-                ed.commit()
             }
         }
         return prefs

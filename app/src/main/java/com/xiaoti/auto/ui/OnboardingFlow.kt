@@ -118,7 +118,7 @@ fun DisclaimerScreen(
             )
             Column {
                 Text("使用前请阅读", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
-                Text("小替 · 本地视觉自动化助手", fontSize = 13.sp, color = c.onSurfaceVariant)
+                Text("小替 ·  本地视觉自动化助手", fontSize = 13.sp, color = c.onSurfaceVariant)
             }
         }
 
@@ -334,7 +334,7 @@ fun OnboardingScreen(
                 0 -> {
                     Text("第 1 步 · 打开 Shizuku", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
                     Text(
-                        "小替依靠 Shizuku 在后台虚拟副屏里运行和点击，无需 Root，主屏照常刷手机。",
+                        "小替依靠 Shizuku 在后台虚拟副屏里运行和点击，无需 Root权限",
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = c.onSurfaceVariant,

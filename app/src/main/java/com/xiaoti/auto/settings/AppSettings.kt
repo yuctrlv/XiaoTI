@@ -2,6 +2,7 @@ package com.xiaoti.auto.settings
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 
 object AppSettings {
 
@@ -273,7 +274,7 @@ object AppSettings {
                     finishAtMs = o.optLong("finishAtMs", 0L).coerceAtLeast(0L),
                 )
             }
-            if (list.isEmpty()) defaultDfmStations() else list
+            list.ifEmpty { defaultDfmStations() }
         }.getOrDefault(defaultDfmStations())
     }
 
@@ -304,33 +305,33 @@ object AppSettings {
     }
 
     fun save(context: Context, s: Snapshot) {
-        prefs(context).edit()
-            .putBoolean(KEY_DEBUG, s.debugMode)
-            .putBoolean(KEY_RUN_LOG, s.runLog)
-            .putFloat(KEY_THRESHOLD, s.threshold)
-            .putInt(KEY_MAX_RETRY, s.maxRetry)
-            .putString(KEY_OVERLAY, s.panel.name)
-            .putInt(KEY_FRAME_TIMEOUT, s.frameTimeout)
-            .putBoolean(KEY_CROP_MAIN_SCREEN, s.cropMainScreen)
-            .putString(KEY_UI_STYLE, s.uiStyle.name)
-            .putString(KEY_THEME_MODE, s.themeMode.name)
-            .putString(KEY_ACCENT_COLOR, s.accentColor.name)
-            .putBoolean(KEY_AUTO_OPEN_PREVIEW, s.autoOpenPreview)
-            .putBoolean(KEY_KILL_ON_CLOSE, s.killOnClose)
-            .putBoolean(KEY_AUTO_CLOSE_DISPLAY, s.autoCloseDisplayOnFinish)
-            .putString(KEY_HUMANIZE_LEVEL, s.humanizeLevel.name)
-            .putBoolean(KEY_DISCLAIMER_ACCEPTED, s.disclaimerAccepted)
-            .putBoolean(KEY_ONBOARDING_DONE, s.onboardingDone)
-            .putBoolean(KEY_SCHEDULE_ENABLED, s.scheduleEnabled)
-            .putInt(KEY_SCHEDULE_INTERVAL_HOURS, s.scheduleIntervalHours)
-            .putLong(KEY_SCHEDULE_NEXT_MS, s.scheduleNextTriggerMs)
-            .putBoolean(KEY_QUIET_ENABLED, s.quietHoursEnabled)
-            .putInt(KEY_QUIET_START, s.quietStartHour)
-            .putInt(KEY_QUIET_END, s.quietEndHour)
-            .putBoolean(KEY_MUTE_DURING_RUN, s.muteDuringRun)
-            .putBoolean(KEY_AUTO_BUY_MATERIALS, s.autoBuyMaterials)
-            .putBoolean(KEY_DRY_RUN_MODE, s.dryRunMode)
-            .putString(KEY_DFM_STATIONS, encodeStations(s.dfmStations))
-            .apply()
+        prefs(context).edit {
+            putBoolean(KEY_DEBUG, s.debugMode)
+                .putBoolean(KEY_RUN_LOG, s.runLog)
+                .putFloat(KEY_THRESHOLD, s.threshold)
+                .putInt(KEY_MAX_RETRY, s.maxRetry)
+                .putString(KEY_OVERLAY, s.panel.name)
+                .putInt(KEY_FRAME_TIMEOUT, s.frameTimeout)
+                .putBoolean(KEY_CROP_MAIN_SCREEN, s.cropMainScreen)
+                .putString(KEY_UI_STYLE, s.uiStyle.name)
+                .putString(KEY_THEME_MODE, s.themeMode.name)
+                .putString(KEY_ACCENT_COLOR, s.accentColor.name)
+                .putBoolean(KEY_AUTO_OPEN_PREVIEW, s.autoOpenPreview)
+                .putBoolean(KEY_KILL_ON_CLOSE, s.killOnClose)
+                .putBoolean(KEY_AUTO_CLOSE_DISPLAY, s.autoCloseDisplayOnFinish)
+                .putString(KEY_HUMANIZE_LEVEL, s.humanizeLevel.name)
+                .putBoolean(KEY_DISCLAIMER_ACCEPTED, s.disclaimerAccepted)
+                .putBoolean(KEY_ONBOARDING_DONE, s.onboardingDone)
+                .putBoolean(KEY_SCHEDULE_ENABLED, s.scheduleEnabled)
+                .putInt(KEY_SCHEDULE_INTERVAL_HOURS, s.scheduleIntervalHours)
+                .putLong(KEY_SCHEDULE_NEXT_MS, s.scheduleNextTriggerMs)
+                .putBoolean(KEY_QUIET_ENABLED, s.quietHoursEnabled)
+                .putInt(KEY_QUIET_START, s.quietStartHour)
+                .putInt(KEY_QUIET_END, s.quietEndHour)
+                .putBoolean(KEY_MUTE_DURING_RUN, s.muteDuringRun)
+                .putBoolean(KEY_AUTO_BUY_MATERIALS, s.autoBuyMaterials)
+                .putBoolean(KEY_DRY_RUN_MODE, s.dryRunMode)
+                .putString(KEY_DFM_STATIONS, encodeStations(s.dfmStations))
+        }
     }
 }

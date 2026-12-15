@@ -42,6 +42,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -218,25 +219,50 @@ private fun App(
         }
     }
 
+    fun launchCatchUpNow() {
+        HarvestScheduler.clearOverdue(context)
+        val target = apps.firstOrNull { it.packageName == DFM_PACKAGE } ?: apps.firstOrNull() ?: return
+        catchUpScope.launch {
+            ShizukuGate.refresh()
+            if (!ShizukuGate.status.value.hasShellPower) {
+                RunLog.record(RunLog.Kind.SYS, text = "补跑取消：Shizuku 尚未就绪")
+                return@launch
+            }
+            if (!VirtualScreenClient.state.value.connected) {
+                VirtualScreenClient.bind()
+                var waited = 0L
+                while (!VirtualScreenClient.state.value.connected && waited < 5_000L) {
+                    delay(200)
+                    waited += 200
+                }
+            }
+            if (!VirtualScreenClient.state.value.connected) {
+                RunLog.record(RunLog.Kind.SYS, text = "补跑取消：副屏服务 5 秒内未连接")
+                return@launch
+            }
+            val cfg = VirtualDisplayConfig.load(context)
+            if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
+                VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
+                delay(800)
+            }
+            VirtualScreenClient.launchPackage(target.packageName)
+            delay(900)
+            AutomationRunner.start(
+                catchUpScope,
+                target.copy(threshold = settings.threshold),
+                context,
+                settings.frameTimeout,
+                settings.maxRetry,
+            )
+        }
+    }
+
     LaunchedEffect(catchUpCountdown) {
         if (catchUpCountdown > 0) {
             delay(1000)
             if (catchUpCountdown == 1) {
                 catchUpCountdown = 0
-                HarvestScheduler.clearOverdue(context)
-                val target = apps.firstOrNull { it.packageName == DFM_PACKAGE } ?: apps.firstOrNull()
-                if (target != null && ShizukuGate.status.value.hasShellPower) {
-                    if (!VirtualScreenClient.state.value.connected) VirtualScreenClient.bind()
-                    delay(400)
-                    val cfg = VirtualDisplayConfig.load(context)
-                    if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
-                        VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
-                        delay(800)
-                    }
-                    VirtualScreenClient.launchPackage(target.packageName)
-                    delay(700)
-                    AutomationRunner.start(catchUpScope, target.copy(threshold = settings.threshold), context, settings.frameTimeout, settings.maxRetry)
-                }
+                launchCatchUpNow()
             } else {
                 catchUpCountdown--
             }
@@ -429,7 +455,8 @@ private fun App(
             confirmText = "立即开始",
             cancelText = "取消本次",
             onConfirm = {
-                catchUpCountdown = 1
+                catchUpCountdown = 0
+                launchCatchUpNow()
             },
             onDismiss = {
                 catchUpCountdown = 0

@@ -100,16 +100,23 @@ object HarvestScheduler {
         val settings = AppSettings.load(context)
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return 0L
         val pi = alarmPendingIntent(context)
+        val showIntent = PendingIntent.getActivity(
+            context,
+            REQ_CODE + 1,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am.canScheduleExactAlarms()) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+            // 优先使用 setAlarmClock（系统级闹钟白名单，Doze 休眠也准点唤醒，且合法豁免 Android 14+ 后台拉起前台服务限制）
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()) {
+                am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerMs, showIntent), pi)
             } else {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
             }
         } catch (e: SecurityException) {
-            Log.w(TAG, "精确闹钟无权限，降级为普通唤醒闹钟", e)
+            Log.w(TAG, "系统闹钟通道无权限，降级为普通唤醒闹钟", e)
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
         }
         runtimePrefs(context).edit()
@@ -191,8 +198,20 @@ object HarvestScheduler {
 
 class HarvestAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != HarvestScheduler.ACTION_HARVEST_ALARM) return
+        val action = intent?.action ?: return
         val settings = AppSettings.load(context)
+        RunLog.init(context, settings.runLog)
+
+        if (action == Intent.ACTION_BOOT_COMPLETED) {
+            if (settings.scheduleEnabled && settings.scheduleNextTriggerMs > System.currentTimeMillis()) {
+                HarvestScheduler.scheduleAtExactMs(context, settings.scheduleNextTriggerMs, source = "开机恢复预约")
+            } else if (settings.scheduleEnabled && settings.scheduleNextTriggerMs > 0L) {
+                HarvestScheduler.setOverduePending(context, true)
+            }
+            return
+        }
+
+        if (action != HarvestScheduler.ACTION_HARVEST_ALARM) return
         if (!settings.scheduleEnabled) return
 
         val svc = Intent(context, HarvestForegroundService::class.java)
@@ -204,6 +223,9 @@ class HarvestAlarmReceiver : BroadcastReceiver() {
             }
         }.onFailure { e ->
             Log.e("XiaoTi-Schedule", "拉起定时收菜前台服务失败", e)
+            HarvestScheduler.setOverduePending(context, true)
+            RunLog.record(RunLog.Kind.SYS, text = "⏰ 定时闹钟拉起后台服务被系统拦截（${e.javaClass.simpleName}），已挂起等待解锁/打开 App 补跑")
+            AlertNotifier.notify(context, "sched_blocked", "定时收菜被系统拦截", "请点进小替立即补跑，并检查系统自启动/电池白名单")
         }
     }
 }
