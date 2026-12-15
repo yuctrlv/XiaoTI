@@ -37,9 +37,9 @@ enum class ScrollDir(val label: String) {
 }
 
 enum class ScrollStrength(val label: String, val spanRatio: Float, val durationMs: Int, val desc: String) {
-    GENTLE("轻柔微移", 0.18f, 750, "慢推稳停无惯性，一格一格找防滑过头"),
-    NORMAL("标准翻屏", 0.28f, 780, "慢推半屏无惯性，前后屏留重叠防甩飞目标"),
-    STRONG("大幅快翻", 0.55f, 380, "较大跨度快滚，适合长列表快速到底"),
+    GENTLE("轻柔微移", 0.22f, 520, "慢推稳停无惯性，一格一格找防滑过头"),
+    NORMAL("标准翻屏", 0.38f, 420, "干脆推进兼顾重叠区，配合核对铁闸极速查找"),
+    STRONG("大幅快翻", 0.58f, 300, "较大跨度快滚，适合长列表快速到底或回顶"),
 }
 
 /** 单步重复执行模式（每一遍都重新抓帧识别确认画面后再点击，绝不盲戳旧坐标） */

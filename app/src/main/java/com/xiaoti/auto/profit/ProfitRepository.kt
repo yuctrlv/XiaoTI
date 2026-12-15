@@ -55,6 +55,7 @@ object ProfitRepository : AppSettings.CraftRecommendationSource {
         val profitPerHour: Long,
         val periodText: String,
         val durationsByLevel: Map<Int, Int> = emptyMap(),
+        val subcategory: String = "",
     ) {
         /** 按指定制造台等级动态折算耗时与每小时利润 */
         fun forLevel(level: Int): CraftItemProfit? {
@@ -233,6 +234,7 @@ object ProfitRepository : AppSettings.CraftRecommendationSource {
             val bestSec = durMap[3] ?: durMap.values.minOrNull() ?: (periodHours * 3600.0).toInt()
             val effHours = if (bestSec > 0) bestSec / 3600.0 else periodHours
             val pph = if (effHours > 0.0) (estProfit / effHours).roundToLong() else 0L
+            val subcat = o.optString("output_subcategory", "").trim()
             buckets[place]?.add(
                 CraftItemProfit(
                     stationId = place,
@@ -242,6 +244,7 @@ object ProfitRepository : AppSettings.CraftRecommendationSource {
                     profitPerHour = pph,
                     periodText = formatDuration(bestSec),
                     durationsByLevel = durMap,
+                    subcategory = subcat,
                 ),
             )
         }
@@ -300,6 +303,7 @@ object ProfitRepository : AppSettings.CraftRecommendationSource {
                             .put("estimatedProfit", it.estimatedProfit)
                             .put("profitPerHour", it.profitPerHour)
                             .put("periodText", it.periodText)
+                            .put("subcategory", it.subcategory)
                             .put("durationsByLevel", dlObj),
                     )
                 }
@@ -342,6 +346,7 @@ object ProfitRepository : AppSettings.CraftRecommendationSource {
                             profitPerHour = o.optLong("profitPerHour", 0L),
                             periodText = o.optString("periodText", "--"),
                             durationsByLevel = durMap,
+                            subcategory = o.optString("subcategory", "").trim(),
                         ),
                     )
                 }
@@ -350,6 +355,84 @@ object ProfitRepository : AppSettings.CraftRecommendationSource {
             if (map.values.all { it.isEmpty() }) null
             else SnapshotState(itemsByStation = map, source = DataSource.CACHE, updatedAtMs = updatedAt)
         }.getOrNull()
+    }
+
+    /**
+     * 解析目标道具在游戏内制造台「全部类型」下拉框中对应的分类标签词。
+     * 优先使用 moligod 接口返回的 output_subcategory，离线兜底时结合名称关键词推断。
+     */
+    fun resolveDropdownCategoryLabel(stationId: String, itemName: String): String? {
+        val clean = cleanName(itemName)
+        if (clean.isBlank()) return null
+        val subcat = _state.value.itemsByStation[stationId]
+            ?.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+            ?.subcategory
+            .orEmpty()
+        return when (stationId) {
+            "tech" -> when (subcat) {
+                "gunRifle" -> "突击步枪"
+                "gunSMG" -> "冲锋枪"
+                "gunSniper" -> "狙击枪"
+                "gunShotgun" -> "霰弹枪"
+                "gunMP" -> "精确射手步枪"
+                "gunLMG" -> "机枪"
+                "special" -> "特殊武器"
+                "accScope" -> "瞄具"
+                "accMuzzle" -> "枪口"
+                "accStock" -> "枪托"
+                "accForeGrip" -> "前握把"
+                "accBackGrip" -> "后握把"
+                "accFunctional" -> "战术配件"
+                else -> when {
+                    clean.contains("瞄准镜") || clean.contains("狙击镜") || clean.contains("红点") || clean.contains("全息") -> "瞄具"
+                    clean.contains("消音") || clean.contains("消焰") || clean.contains("补偿器") || clean.contains("抑制器") || clean.contains("制退器") -> "枪口"
+                    clean.contains("前握把") -> "前握把"
+                    clean.contains("后握把") -> "后握把"
+                    clean.contains("枪托") -> "枪托"
+                    clean.contains("导气") || clean.contains("手电") || clean.contains("镭指") || clean.contains("激光") || clean.contains("遮光罩") -> "战术配件"
+                    else -> null
+                }
+            }
+            "armor" -> when (subcat) {
+                "helmet" -> "头盔"
+                "armor" -> "护甲"
+                "chest" -> "胸挂"
+                "bag" -> "背包"
+                else -> when {
+                    clean.contains("头盔") -> "头盔"
+                    clean.contains("防弹衣") || clean.contains("装甲") || clean.contains("防弹背心") -> "护甲"
+                    clean.contains("胸挂") || clean.contains("战术背心") -> "胸挂"
+                    clean.contains("背包") || clean.contains("登山包") -> "背包"
+                    else -> null
+                }
+            }
+            "pharmacy" -> if (clean.contains("维修")) "维修插板" else "药品"
+            "workbench" -> when (subcat) {
+                "ammo5.56x45" -> "5.56x45mm"
+                "ammo7.62x39" -> "7.62x39mm"
+                "ammo5.45x39" -> "5.45x39mm"
+                "ammo5.8x42" -> "5.8x42mm"
+                "ammo7.62x51" -> "7.62x51mm"
+                "ammo7.62x54" -> "7.62x54R"
+                "ammo6.8x51" -> "6.8x51mm"
+                "ammo9x19" -> "9x19mm"
+                "ammo9x39" -> "9x39mm"
+                "ammo12.7x55" -> "12.7x55mm"
+                "ammo4.6x30" -> "4.6x30mm"
+                "ammo5.7x28" -> "5.7x28mm"
+                "ammo12" -> "12 Gauge"
+                "ammo.338" -> ".338"
+                "ammo.357" -> ".357"
+                "ammo.45" -> ".45"
+                "ammo.45-70" -> "45-70"
+                "ammo.50" -> ".50 AE"
+                "ammo.50BMG" -> ".50 BMG"
+                ".300" -> ".300"
+                "ammoArrow" -> "箭矢"
+                else -> null
+            }
+            else -> null
+        }
     }
 
     /** 内置离线兜底推荐表：确保断网/首次无缓存时首页 4 个制造台依然有常见高收益道具可选 */

@@ -91,42 +91,49 @@ data class VirtualDisplayConfig(
             if (m.widthPixels > 0 && m.heightPixels > 0) m else null
         }.getOrNull()
 
-        /** 按本机屏幕等比算一份副屏配置（默认横屏 16:9 游戏模式；landscape=false 为竖屏） */
+        // 统一横屏游戏副屏尺寸（1600×726，比例 2.20:1 与实测基准误差 <0.08%，
+        // 像素量比 2048×930 省 40%，老手机/低内存/折叠屏/平板全机型流畅兼容且坐标零偏移）
+        const val UNIFIED_GAME_WIDTH = 1600
+        const val UNIFIED_GAME_HEIGHT = 726
+        const val UNIFIED_GAME_DPI = 280
+
+        /**
+         * 副屏默认配置：
+         * - 横屏游戏模式（landscape = true）：统一使用高兼容 1600×726 @280dpi，
+         *   彻底屏蔽直板机/老机/折叠屏/平板的屏幕比例差异，保证所有 OCR 与百分比坐标 100% 通用；
+         * - 竖屏模式（landscape = false）：按本机主屏等比缩放。
+         */
         fun deviceDefault(context: Context, landscape: Boolean = true): VirtualDisplayConfig {
+            if (landscape) {
+                Log.i(
+                    TAG,
+                    "使用全机型统一横屏副屏：${UNIFIED_GAME_WIDTH}x$UNIFIED_GAME_HEIGHT @${UNIFIED_GAME_DPI}dpi",
+                )
+                return VirtualDisplayConfig(
+                    width = UNIFIED_GAME_WIDTH,
+                    height = UNIFIED_GAME_HEIGHT,
+                    densityDpi = UNIFIED_GAME_DPI,
+                    launchComponent = DEFAULT_COMPONENT,
+                    landscape = true,
+                )
+            }
             val m = readPhysicalMetrics(context)
             if (m != null) {
                 val longSide = maxOf(m.widthPixels, m.heightPixels)
                 val shortSide = minOf(m.widthPixels, m.heightPixels)
                 val ratio = if (longSide > MAX_LONG_SIDE) MAX_LONG_SIDE.toFloat() / longSide else 1f
-                // 宽高取偶数，兼容各类 Surface / 编码器
                 val scaledLong = ((longSide * ratio).toInt() / 2) * 2
                 val scaledShort = ((shortSide * ratio).toInt() / 2) * 2
-                val w = if (landscape) scaledLong else scaledShort
-                val h = if (landscape) scaledShort else scaledLong
-                val dpi = computeSafeDpi(w, h, m.densityDpi, shortSide)
-                Log.i(
-                    TAG,
-                    "按手机屏幕算副屏尺寸(${if (landscape) "横屏" else "竖屏"})：" +
-                        "${m.widthPixels}x${m.heightPixels} @${m.densityDpi}dpi → ${w}x$h @${dpi}dpi",
-                )
+                val dpi = computeSafeDpi(scaledShort, scaledLong, m.densityDpi, shortSide)
                 return VirtualDisplayConfig(
-                    width = w,
-                    height = h,
+                    width = scaledShort,
+                    height = scaledLong,
                     densityDpi = dpi,
                     launchComponent = DEFAULT_COMPONENT,
-                    landscape = landscape,
+                    landscape = false,
                 )
             }
-            return if (landscape) {
-                VirtualDisplayConfig(
-                    width = DEFAULT_HEIGHT,
-                    height = DEFAULT_WIDTH,
-                    densityDpi = DEFAULT_DENSITY_DPI,
-                    landscape = true,
-                )
-            } else {
-                VirtualDisplayConfig()
-            }
+            return VirtualDisplayConfig()
         }
 
         fun load(context: Context): VirtualDisplayConfig {

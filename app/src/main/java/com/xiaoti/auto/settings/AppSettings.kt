@@ -31,6 +31,7 @@ object AppSettings {
     const val KEY_QUIET_END = "quiet_end_hour"
     const val KEY_MUTE_DURING_RUN = "mute_during_run"
     const val KEY_AUTO_BUY_MATERIALS = "auto_buy_materials"
+    const val KEY_DRY_RUN_MODE = "dry_run_mode"
     const val KEY_DFM_STATIONS = "dfm_stations_json"
 
     /** 三角洲特勤处单个制造台配置（autoProfit=true 跟随利润第1名；否则按 selectedItem；为空表示只收菜不续造） */
@@ -173,6 +174,8 @@ object AppSettings {
         val muteDuringRun: Boolean = true,
         /** 材料不足时自动购买补齐（默认关，保护哈夫币） */
         val autoBuyMaterials: Boolean = false,
+        /** 安全演练模式：完整演练导航、分类筛选与选品核对，但在购买/生产前自动拦截返回（0消耗测试） */
+        val dryRunMode: Boolean = false,
         /** 特勤处 4 个制造台配置 */
         val dfmStations: List<DfmStationConfig> = defaultDfmStations(),
     )
@@ -212,6 +215,7 @@ object AppSettings {
             quietEndHour = p.getInt(KEY_QUIET_END, 8).coerceIn(0, 23),
             muteDuringRun = p.getBoolean(KEY_MUTE_DURING_RUN, true),
             autoBuyMaterials = p.getBoolean(KEY_AUTO_BUY_MATERIALS, false),
+            dryRunMode = p.getBoolean(KEY_DRY_RUN_MODE, false),
             dfmStations = parseStations(p.getString(KEY_DFM_STATIONS, null)),
         )
     }
@@ -325,6 +329,7 @@ object AppSettings {
             .putInt(KEY_QUIET_END, s.quietEndHour)
             .putBoolean(KEY_MUTE_DURING_RUN, s.muteDuringRun)
             .putBoolean(KEY_AUTO_BUY_MATERIALS, s.autoBuyMaterials)
+            .putBoolean(KEY_DRY_RUN_MODE, s.dryRunMode)
             .putString(KEY_DFM_STATIONS, encodeStations(s.dfmStations))
             .apply()
     }

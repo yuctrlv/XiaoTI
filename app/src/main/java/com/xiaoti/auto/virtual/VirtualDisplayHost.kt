@@ -187,8 +187,10 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         val focusFlag = hiddenFlag("VIRTUAL_DISPLAY_FLAG_OWN_FOCUS")
         val trustedFlag = hiddenFlag("VIRTUAL_DISPLAY_FLAG_TRUSTED")
         val destroyContentFlag = hiddenFlag("VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL")
-        val rotatesFlag = hiddenFlag("VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT")
+        // 原生横屏副屏（如 1600×726）不需要随内容旋转，避免部分 ROM 联动点亮主屏自动旋转
+        val rotatesFlag = if (width >= height) 0 else hiddenFlag("VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT")
         val noStealFocusFlag = hiddenFlag("VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED")
+        captureOriginalAutoRotateIfNeeded()
 
         val candidates = intArrayOf(
             baseFlags or destroyContentFlag or rotatesFlag or touchFlag or focusFlag or trustedFlag or noStealFocusFlag,
@@ -287,6 +289,16 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         return runShell("am force-stop $pkg", "强行关闭 $pkg")
     }
 
+    /** 通过 appops 仅对目标包名静音及禁止抢占音频焦点（绝不影响主屏刷视频/听音乐） */
+    fun setPackageAudioMuted(packageName: String, muted: Boolean): Boolean {
+        val pkg = packageName.trim()
+        if (pkg.isBlank() || pkg == "com.xiaoti.auto" || !SAFE_PKG_REGEX.matches(pkg)) return false
+        val mode = if (muted) "ignore" else "allow"
+        val okAudio = runShell("cmd appops set $pkg PLAY_AUDIO $mode", "${if (muted) "静音" else "恢复声音"} $pkg")
+        val okFocus = runShell("cmd appops set $pkg TAKE_AUDIO_FOCUS $mode", "${if (muted) "禁抢焦点" else "恢复焦点"} $pkg")
+        return okAudio || okFocus
+    }
+
     @SuppressLint("PrivateApi")
     private fun removeTasksOnDisplay(targetDisplayId: Int): Set<String> {
         val pkgs = linkedSetOf<String>()
@@ -330,6 +342,7 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         }
         for (pkg in toKill) {
             if (pkg != "com.xiaoti.auto" && !pkg.startsWith("com.android.systemui") && !pkg.startsWith("com.android.launcher")) {
+                setPackageAudioMuted(pkg, false)
                 forceStopPackage(pkg)
             }
         }
@@ -337,6 +350,32 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
             SystemClock.sleep(100)
         }
         destroy()
+        restoreAutoRotateIfChanged()
+    }
+
+    @Volatile
+    private var savedAutoRotateBeforeRun: Int = -1
+
+    private fun readSystemAutoRotate(): Int = runCatching {
+        val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", "settings get system accelerometer_rotation"))
+        val out = p.inputStream.bufferedReader().readText().trim()
+        p.waitFor()
+        out.toIntOrNull() ?: -1
+    }.getOrDefault(-1)
+
+    private fun captureOriginalAutoRotateIfNeeded() {
+        if (savedAutoRotateBeforeRun < 0) {
+            savedAutoRotateBeforeRun = readSystemAutoRotate()
+        }
+    }
+
+    private fun restoreAutoRotateIfChanged() {
+        val orig = savedAutoRotateBeforeRun
+        if (orig != 0) return
+        val cur = readSystemAutoRotate()
+        if (cur == 1) {
+            runShell("settings put system accelerometer_rotation 0", "还原被系统误改的自动旋转开关")
+        }
     }
 
     // ---------------------------------------------------------------- 启动 App + 横屏自动同步
@@ -347,7 +386,10 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
      */
     @SuppressLint("PrivateApi")
     private fun syncOrientationIfLetterboxed(targetDisplayId: Int) {
+        restoreAutoRotateIfChanged()
         if (Build.VERSION.SDK_INT < 34) return
+        // 原生横屏副屏（如 1600×726）无需反向旋转纠偏，避免游戏竖屏闪屏阶段误调 freezeDisplayRotation 联动点亮主屏「自动旋转」
+        if (width >= height) return
         runCatching {
             val task = queryTasks(targetDisplayId).firstOrNull() ?: return
             val taskInfoCls = Class.forName("android.app.TaskInfo")

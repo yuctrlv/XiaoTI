@@ -68,6 +68,9 @@ interface IXiaotiService {
     /** 结束副屏并彻底关闭副屏上的目标应用任务与进程，防止弹回前台或挂后台耗电 */
     void destroyVirtualDisplayAndStop(String packageName) = 20;
 
+    /** 通过 appops 单独控制目标包名的播放音频与音频焦点权限（不影响主屏其他应用） */
+    boolean setPackageAudioMuted(String packageName, boolean muted) = 21;
+
     // Shizuku 约定事务码
     oneway void destroy() = 16777114;
 }

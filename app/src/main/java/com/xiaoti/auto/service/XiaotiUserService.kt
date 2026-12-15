@@ -94,6 +94,9 @@ class XiaotiUserService : IXiaotiService.Stub {
     override fun forceStopPackage(packageName: String?): Boolean =
         host.forceStopPackage(packageName.orEmpty())
 
+    override fun setPackageAudioMuted(packageName: String?, muted: Boolean): Boolean =
+        host.setPackageAudioMuted(packageName.orEmpty(), muted)
+
     override fun destroy() {
         Log.i(TAG, "收到 destroy，清理并退出 UserService 进程")
         runCatching { host.destroy() }

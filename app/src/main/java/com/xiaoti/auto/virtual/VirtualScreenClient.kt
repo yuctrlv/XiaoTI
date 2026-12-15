@@ -46,7 +46,7 @@ object VirtualScreenClient {
 
     private const val TAG = "XiaoTi-Client"
     private const val SERVICE_TAG = "xiaoti-virtual-display"
-    private const val SERVICE_VERSION = 14
+    private const val SERVICE_VERSION = 17
 
     private const val PREVIEW_INTERVAL_MS = 55L // ~18 FPS 丝滑预览
     private const val IDLE_INTERVAL_MS = 280L   // 预览关闭时低功耗更新原始帧
@@ -124,6 +124,12 @@ object VirtualScreenClient {
             Log.i(TAG, "UserService 已连接 name=$name")
             service = IXiaotiService.Stub.asInterface(binder)
             _state.value = _state.value.copy(connected = true, detail = "UserService 已连接")
+            // 冷启动/重连兜底恢复游戏声音，防止极端闪退后残留静音
+            if (!com.xiaoti.auto.automation.AutomationRunner.state.value.running) {
+                Thread {
+                    runCatching { setPackageAudioMuted("com.tencent.tmgp.dfm", false) }
+                }.apply { isDaemon = true }.start()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -145,7 +151,7 @@ object VirtualScreenClient {
         )
             .daemon(false)
             .processNameSuffix("vdisplay")
-            .debuggable(true)
+            .debuggable(BuildConfig.DEBUG)
             .version(SERVICE_VERSION)
             .tag(SERVICE_TAG)
 
@@ -275,6 +281,12 @@ object VirtualScreenClient {
     fun forceStopPackage(packageName: String): Boolean {
         val s = service ?: return false
         return runCatching { s.forceStopPackage(packageName) }.getOrDefault(false)
+    }
+
+    /** 仅对目标应用包名静音/恢复声音（走 appops，绝不影响主屏刷视频或听歌） */
+    fun setPackageAudioMuted(packageName: String, muted: Boolean): Boolean {
+        val s = service ?: return false
+        return runCatching { s.setPackageAudioMuted(packageName, muted) }.getOrDefault(false)
     }
 
     // ---------------------------------------------------------------- 高帧率直连取帧与自动扶正

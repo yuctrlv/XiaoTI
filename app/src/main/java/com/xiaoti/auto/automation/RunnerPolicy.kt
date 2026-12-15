@@ -533,9 +533,10 @@ object RunnerPolicy {
     fun parseCountdownSeconds(rawText: String): Long {
         if (rawText.isBlank()) return -1L
         val cleaned = rawText.trim().replace('：', ':')
-        // 1. HH:MM:SS 或 H:MM:SS
+        // 1. HH:MM:SS 或 H:MM:SS（若小闹钟图标被 OCR 误认成首位数字如 "411:46:33"/"904:24:40"，取后两位还原真实小时）
         Regex("""(\d{1,3})[:.](\d{1,2})[:.](\d{1,2})""").find(cleaned)?.let { m ->
-            val h = m.groupValues[1].toLongOrNull() ?: 0L
+            var h = m.groupValues[1].toLongOrNull() ?: 0L
+            if (h >= 100L) h %= 100L
             val min = m.groupValues[2].toLongOrNull() ?: 0L
             val sec = m.groupValues[3].toLongOrNull() ?: 0L
             if (min < 60 && sec < 60) {
@@ -543,8 +544,29 @@ object RunnerPolicy {
                 if (total > 0L) return total
             }
         }
-        // 2. MM:SS
-        Regex("""(\d{1,3}):(\d{1,2})""").find(cleaned)?.let { m ->
+        // 1.5 容错：OCR 漏掉第二个冒号（如 "07:2027"）或第一个冒号（如 "0720:27"），绝不截半段误当成 MM:SS！
+        Regex("""(\d{1,3})[:.](\d{2})(\d{2})(?!\d)""").find(cleaned)?.let { m ->
+            var h = m.groupValues[1].toLongOrNull() ?: 0L
+            if (h >= 100L) h %= 100L
+            val min = m.groupValues[2].toLongOrNull() ?: 0L
+            val sec = m.groupValues[3].toLongOrNull() ?: 0L
+            if (min < 60 && sec < 60) {
+                val total = h * 3600L + min * 60L + sec
+                if (total > 0L) return total
+            }
+        }
+        Regex("""(\d{2,3})(\d{2})[:.](\d{2})(?!\d)""").find(cleaned)?.let { m ->
+            var h = m.groupValues[1].toLongOrNull() ?: 0L
+            if (h >= 100L) h %= 100L
+            val min = m.groupValues[2].toLongOrNull() ?: 0L
+            val sec = m.groupValues[3].toLongOrNull() ?: 0L
+            if (min < 60 && sec < 60) {
+                val total = h * 3600L + min * 60L + sec
+                if (total > 0L) return total
+            }
+        }
+        // 2. MM:SS（要求末尾无多余数字，防止把漏冒号的 HH:MMSS 错截成 MM:SS）
+        Regex("""(\d{1,3}):(\d{2})(?!\d)""").find(cleaned)?.let { m ->
             val min = m.groupValues[1].toLongOrNull() ?: 0L
             val sec = m.groupValues[2].toLongOrNull() ?: 0L
             if (sec < 60) {
@@ -583,5 +605,27 @@ object RunnerPolicy {
             return m.groupValues[1].toIntOrNull() ?: 0
         }
         return 0
+    }
+
+    /**
+     * 判断当前画面是否处于游戏冷启动/更新加载态（老手机较慢时自动延长超时等待，绝不误报未登录）。
+     */
+    fun isGameLoadingText(ocrText: String): Boolean {
+        if (ocrText.isBlank()) return false
+        val lower = ocrText.lowercase()
+        val keywords = listOf(
+            "正在检查扩展资源",
+            "检查扩展资源",
+            "正在初始化",
+            "正在更新",
+            "检查更新",
+            "正在加载",
+            "资源加载",
+            "正在连接",
+            "着色器",
+            "unreal",
+            "timi",
+        )
+        return keywords.any { lower.contains(it) }
     }
 }

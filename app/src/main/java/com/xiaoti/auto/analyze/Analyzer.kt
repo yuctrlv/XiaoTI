@@ -78,6 +78,7 @@ object Analyzer {
         rules: List<ScreenRule>,
         forceOcr: Boolean = false,
         rotationIndex: Int = 0,
+        ocrCropNorm: FloatArray? = null,
     ): Snapshot {
         if (jpeg.isEmpty()) {
             val s = Snapshot(error = "没拿到画面")
@@ -109,7 +110,36 @@ object Analyzer {
                     activeRules.isEmpty() ||
                     activeRules.any { r -> r.screenText.any { it.isNotBlank() } || r.targetText.isNotBlank() }
 
-                val ocr = if (needOcr) OcrEngine.recognize(decoded) else null
+                val ocr = if (needOcr) {
+                    if (ocrCropNorm != null && ocrCropNorm.size == 4) {
+                        val cL = (ocrCropNorm[0] * decoded.width).toInt().coerceIn(0, decoded.width - 1)
+                        val cT = (ocrCropNorm[1] * decoded.height).toInt().coerceIn(0, decoded.height - 1)
+                        val cR = (ocrCropNorm[2] * decoded.width).toInt().coerceIn(cL + 1, decoded.width)
+                        val cB = (ocrCropNorm[3] * decoded.height).toInt().coerceIn(cT + 1, decoded.height)
+                        val crop = android.graphics.Bitmap.createBitmap(decoded, cL, cT, cR - cL, cB - cT)
+                        try {
+                            val sub = OcrEngine.recognize(crop)
+                            val mapped = sub.lines.map { ln ->
+                                val fullRect = android.graphics.Rect(
+                                    ln.rect.left + cL,
+                                    ln.rect.top + cT,
+                                    ln.rect.right + cL,
+                                    ln.rect.bottom + cT,
+                                )
+                                ln.copy(
+                                    rect = fullRect,
+                                    nx = (fullRect.exactCenterX() / decoded.width).coerceIn(0f, 1f),
+                                    ny = (fullRect.exactCenterY() / decoded.height).coerceIn(0f, 1f),
+                                )
+                            }
+                            sub.copy(lines = mapped)
+                        } finally {
+                            if (!crop.isRecycled) crop.recycle()
+                        }
+                    } else {
+                        OcrEngine.recognize(decoded)
+                    }
+                } else null
                 // 数字每帧都在变，先剔掉再匹配；原行仍保留在 ocr 里供日志排查。
                 val matchLines = ocr?.lines?.mapNotNull(::cleanForMatch) ?: emptyList()
 

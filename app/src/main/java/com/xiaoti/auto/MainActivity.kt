@@ -1,6 +1,8 @@
 package com.xiaoti.auto
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -16,10 +18,20 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
@@ -50,9 +62,12 @@ import com.xiaoti.auto.rules.SingleAppPack
 import com.xiaoti.auto.rules.TemplateMatcher
 import com.xiaoti.auto.settings.AppSettings
 import com.xiaoti.auto.settings.PrefsCompat
+import com.xiaoti.auto.settings.UpdateChecker
 import com.xiaoti.auto.shizuku.ShizukuGate
 import com.xiaoti.auto.ui.LogPage
 import com.xiaoti.auto.ui.LspBottomBar
+import com.xiaoti.auto.ui.LspChip
+import com.xiaoti.auto.ui.LspDialog
 import com.xiaoti.auto.ui.LspNavItem
 import com.xiaoti.auto.ui.LspTheme
 import com.xiaoti.auto.ui.LspThemeProvider
@@ -256,6 +271,13 @@ private fun App(
         }
     }
 
+    val availableUpdate by UpdateChecker.availableUpdate.collectAsState()
+
+    LaunchedEffect(Unit) {
+        delay(1500)
+        UpdateChecker.checkSilentlyOnce(context)
+    }
+
     BackHandler(enabled = tab != Tab.HOME) {
         tab = Tab.HOME
     }
@@ -310,6 +332,57 @@ private fun App(
                     selectedIndex = tab.ordinal,
                     onSelect = { tab = tabs[it] },
                 )
+            }
+        }
+
+        availableUpdate?.let { info ->
+            LspDialog(onDismissRequest = { UpdateChecker.dismissPrompt() }) {
+                Text(
+                    "发现新版本 ${info.latestVersion}",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = c.onSurface,
+                )
+                Text(
+                    "当前版本 ${info.currentVersion} · 可从 GitHub Releases 下载更新",
+                    fontSize = 12.sp,
+                    color = c.onSurfaceVariant,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        info.notes,
+                        fontSize = 13.sp,
+                        color = c.onSurface,
+                        lineHeight = 19.sp,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LspChip(
+                        text = "稍后再说",
+                        selected = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = { UpdateChecker.dismissPrompt() },
+                    )
+                    LspChip(
+                        text = "前往下载",
+                        selected = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            UpdateChecker.dismissPrompt()
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
+                            }
+                        },
+                    )
+                }
             }
         }
 
@@ -414,4 +487,4 @@ private fun KeepAliveTabSlot(
 }
 
 private const val DFM_PACKAGE = "com.tencent.tmgp.dfm"
-private const val BUILTIN_PACK_VERSION = 304
+private const val BUILTIN_PACK_VERSION = 308

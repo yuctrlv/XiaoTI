@@ -230,6 +230,12 @@ public class RunnerPolicyTest {
                 && P.parseCountdownSeconds("45:12") == 2712L
                 && P.parseCountdownSeconds("2小时15分") == 8100L
                 && P.parseCountdownSeconds("制造中") == -1L);
+        check("parseCountdownSeconds strips leading clock-icon digit like 411:46:33 -> 11h46m33s",
+            P.parseCountdownSeconds("411:46:33") == (11L * 3600L + 46L * 60L + 33L)
+                && P.parseCountdownSeconds("904:24:40") == (4L * 3600L + 24L * 60L + 40L));
+        check("parseCountdownSeconds recovers missing colon like 07:2027 and 0720:27 instead of truncating to MM:SS",
+            P.parseCountdownSeconds("07:2027") == (7L * 3600L + 20L * 60L + 27L)
+                && P.parseCountdownSeconds("0720:27") == (7L * 3600L + 20L * 60L + 27L));
 
         // ── 14. Scroll bottom detection with OCR overlap guard ──
         float diffPageOverlap = P.ocrLineOverlapRatio(
@@ -246,6 +252,15 @@ public class RunnerPolicyTest {
         );
         check("isScrollBottomReachedWithOcr stops when both OCR is identical and pixel diff is low",
             samePageOverlap >= 0.99f && P.isScrollBottomReachedWithOcr(0.8f, samePageOverlap, 2.5f, 0.85f));
+
+        // ── 15. Game loading / resource check grace detection ──
+        check("isGameLoadingText detects resource check, init and engine splash screens",
+            P.isGameLoadingText("三角洲行动 / 正在检查扩展资源 / 25.0%")
+                && P.isGameLoadingText("正在初始化…")
+                && P.isGameLoadingText("TiMi / Unreal Engine"));
+        check("isGameLoadingText returns false on login or lobby screens",
+            !P.isGameLoadingText("QQ登录 / 微信登录 / 开始游戏")
+                && !P.isGameLoadingText("特勤处 / 仓库 / 改枪台"));
 
         System.out.println("ALL " + passed + " JVM LOGIC TESTS PASSED!");
     }

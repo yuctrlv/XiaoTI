@@ -2,7 +2,6 @@
 
 import android.content.Context
 import android.graphics.BitmapFactory
-import android.media.AudioManager
 import android.util.Log
 import kotlin.math.abs
 import kotlin.random.Random
@@ -51,8 +50,8 @@ import kotlinx.coroutines.launch
 object AutomationRunner {
 
     private const val TAG = "XiaoTi-Auto"
-    private const val TICK_MS = 900L
-    private const val AFTER_ACT_MS = 1200L
+    private const val TICK_MS = 400L
+    private const val AFTER_ACT_MS = 550L
 
     data class State(
         val running: Boolean = false,
@@ -308,7 +307,7 @@ object AutomationRunner {
         stageBreakRequested = false
         fatalStopDetail = ""
         levelsSyncedThisRun = false
-        muteMediaIfNeeded(appContext)
+        muteTargetAppIfNeeded(appContext, profile.packageName)
         _state.value = State(
             running = true,
             packageName = profile.packageName,
@@ -332,12 +331,12 @@ object AutomationRunner {
             }
         }
         job?.invokeOnCompletion {
-            restoreMediaVolume(appContext)
+            restoreTargetAppAudio()
         }
     }
 
     @Volatile
-    private var savedMusicVolume: Int = -1
+    private var mutedTargetPkg: String = ""
 
     private val collectedCountdownsSec = java.util.Collections.synchronizedList(mutableListOf<Long>())
 
@@ -350,29 +349,34 @@ object AutomationRunner {
     @Volatile
     private var levelsSyncedThisRun = false
 
-    private fun muteMediaIfNeeded(ctx: Context?) {
-        if (ctx == null) return
+    private fun muteTargetAppIfNeeded(ctx: Context?, packageName: String) {
+        if (ctx == null || packageName.isBlank()) return
         if (!AppSettings.load(ctx).muteDuringRun) return
-        runCatching {
-            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (cur > 0) {
-                savedMusicVolume = cur
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-                Log.i(TAG, "已自动静音媒体音量（原音量=$cur），结束后恢复")
+        Thread {
+            runCatching {
+                val ok = VirtualScreenClient.setPackageAudioMuted(packageName, true)
+                if (ok) {
+                    mutedTargetPkg = packageName
+                    Log.i(TAG, "🔇 已通过 appops 单独静音 $packageName（不影响主屏音视频）")
+                    RunLog.record(RunLog.Kind.SYS, text = "🔇 已仅对游戏单独静音（不影响主屏 B站/音乐）")
+                } else {
+                    Log.w(TAG, "Shizuku 不可用，跳过单独静音（绝不静音全局媒体音量）")
+                }
             }
-        }
+        }.apply { isDaemon = true }.start()
     }
 
-    private fun restoreMediaVolume(ctx: Context?) {
-        val prev = savedMusicVolume
-        if (prev < 0 || ctx == null) return
-        savedMusicVolume = -1
-        runCatching {
-            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, prev, 0)
-            Log.i(TAG, "已恢复媒体音量=$prev")
-        }
+    private fun restoreTargetAppAudio() {
+        val pkg = mutedTargetPkg.ifBlank { profileRef.packageName }
+        if (pkg.isBlank()) return
+        mutedTargetPkg = ""
+        Thread {
+            runCatching {
+                if (VirtualScreenClient.setPackageAudioMuted(pkg, false)) {
+                    Log.i(TAG, "🔊 已恢复 $pkg 声音与音频焦点")
+                }
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     /** 规则改了但不想打断当前任务时用：直接换掉内存里的那份 */
@@ -399,7 +403,7 @@ object AutomationRunner {
                 detail = "手动停了",
             )
         }
-        restoreMediaVolume(appContext)
+        restoreTargetAppAudio()
     }
 
     fun isRunning(): Boolean = job?.isActive == true
@@ -663,12 +667,10 @@ object AutomationRunner {
             RunLog.record(RunLog.Kind.TASK, taskId = task.id, text = "📁 进入阶段合集「$stageName」（${steps.size} 步，已隔离匹配范围）")
         }
 
-        // 进度用 ruleId 记，插规则不会错位
-        val saved = appContext?.let { ProgressStore.load(it, profile.packageName) }
-        val restoredRuleId = saved?.takeIf { it.taskId == task.id }?.ruleId
-            ?.takeIf { id -> steps.any { it.id == id } }.orEmpty()
-        var index = if (restoredRuleId.isBlank()) 0 else steps.indexOfFirst { it.id == restoredRuleId }
-        var located = restoredRuleId.isNotBlank()
+        // 每次进入阶段一律从第 1 步起跑（依靠智能前瞻自动跳过已过界面），
+        // 彻底杜绝「上次中途停止残留旧断点，导致下次冷启动跳过第 1 步死等超时」的隐蔽 Bug！
+        var index = 0
+        var located = false
         var acted = false
         var attempts = 0
         var completedRepeats = 0
@@ -676,22 +678,19 @@ object AutomationRunner {
         var blankTicks = 0
         var missingTicks = 0
         var waitStartedAt = System.currentTimeMillis()
+        var loadingGraceStartedAt = 0L
+        var autoHomeAttempts = 0
         var taps = 0
         val loopCounts = mutableMapOf<String, Int>()
         val doneRules = mutableSetOf<String>().apply {
             for (k in 0 until index) add(steps[k].id)
         }
 
-        Log.i(
-            TAG,
-            "▶ 任务 ${taskIndex + 1}/$taskCount「${task.name}」共 ${steps.size} 步" +
-                if (restoredRuleId.isNotBlank()) "，从第 ${index + 1} 步「${steps[index].displayName}」接着跑" else "",
-        )
+        Log.i(TAG, "▶ 任务 ${taskIndex + 1}/$taskCount「${task.name}」共 ${steps.size} 步")
         RunLog.record(
             RunLog.Kind.TASK,
             taskId = task.id,
-            text = "开始「${task.name}」共 ${steps.size} 步" +
-                if (restoredRuleId.isNotBlank()) "（从第 ${index + 1} 步「${steps[index].displayName}」续跑）" else "",
+            text = "开始「${task.name}」共 ${steps.size} 步",
         )
 
         if (task.precondition.isNotEmpty() && !waitPrecondition(profile, task)) {
@@ -820,7 +819,7 @@ object AutomationRunner {
                 continue
             }
 
-            // 消费「恢复当前步」指令（重设超时计时与失败计数）
+            // 消费「恢复当前步」指令（重设超时计时与失败计数，并在制造台阶段自动回巢导航）
             if (resumeRequested) {
                 resumeRequested = false
                 waitStartedAt = System.currentTimeMillis()
@@ -828,6 +827,22 @@ object AutomationRunner {
                 attempts = 0
                 failedTaps = 0
                 missingTicks = 0
+                val isStationStage = steps.any { it.bindStation.isNotBlank() }
+                if (isStationStage) {
+                    val returnedToOverview = navigateBackToBlacksiteIfNeeded(task.id)
+                    if (returnedToOverview) {
+                        // 回到特勤处总览页后重置本台指针，自动重新点击本台领取/进入，无需用户手动翻回！
+                        index = 0
+                        doneRules.clear()
+                        acted = false
+                        located = false
+                        RunLog.record(
+                            RunLog.Kind.TASK,
+                            taskId = task.id,
+                            text = "🧭 恢复后已自动导航回特勤处总览，将从本台第 1 步重新衔接执行",
+                        )
+                    }
+                }
             }
 
             if (pausedFlag) {
@@ -1073,8 +1088,31 @@ object AutomationRunner {
             }
 
             if (hit == null) {
-                // 已执行过当前步且画面连续 2 帧切走 → 稳妥推进下一步
+                val isStationStageEarly = steps.any { it.bindStation.isNotBlank() }
+                // 已执行过当前步且画面连续 2 帧切走 → 稳妥推进下一步；
+                // 但若制造台阶段内画面明显偏离到了大厅/模式选择/干员等非制造页（如中途误退），
+                // 绝不当成正常切页推进或直接结束本台，立刻交给自动回巢导航重接！
                 if (acted) {
+                    val strayedOutside = isStationStageEarly && isStrayedOutsideBlacksite(snap.text)
+                    if (strayedOutside && autoHomeAttempts < 2) {
+                        autoHomeAttempts++
+                        acted = false
+                        missingTicks = 0
+                        val returned = navigateBackToBlacksiteIfNeeded(task.id)
+                        if (returned) {
+                            index = 0
+                            doneRules.clear()
+                            located = false
+                            blankTicks = 0
+                            waitStartedAt = System.currentTimeMillis()
+                            RunLog.record(
+                                RunLog.Kind.TASK,
+                                taskId = task.id,
+                                text = "🧭 检测到执行中途偏离出特勤处，已自动回巢并重置本台重接（第 $autoHomeAttempts/2 次）",
+                            )
+                            continue
+                        }
+                    }
                     missingTicks++
                     if (missingTicks >= 2) {
                         advance("画面已经切走")
@@ -1155,74 +1193,71 @@ object AutomationRunner {
                     located = true
                 }
 
-                // 支持图片模板与文字双模滑动查找：等待满 2 帧当前屏未命中时触发滑动查找
-                if (step.scrollToFind && blankTicks == 2) {
-                    var foundHit = scrollToFindHit(step, profile, snap.lines)
-                    // 自动利润模式单台柔性顺延：若第 1 名滑到底未找到（如未解锁），尝试顺延第 2 名道具
-                    if (foundHit == null && step.bindRole == "craft_slot" && step.bindStation.isNotBlank()) {
-                        val backupItem = fallbackCraft[step.bindStation].orEmpty().trim()
-                        if (backupItem.isNotBlank() && !backupItem.equals(step.targetText, ignoreCase = true)) {
-                            RunLog.record(
-                                RunLog.Kind.SCROLL,
-                                taskId = task.id,
-                                ruleId = step.id,
-                                text = "↷ 未找到首选道具「${step.targetText}」，自动顺延尝试备选「$backupItem」",
-                            )
-                            val backupRule = applyCraftItemToSlot(step, backupItem)
-                            foundHit = scrollToFindHit(backupRule, profile)
-                        }
-                    }
-                    val selectedRule = foundHit?.rule ?: step
-                    if (foundHit != null) {
-                        val tappedOk = actOn(foundHit, jpeg)
-                        if (stageBreakRequested || !tappedOk) {
-                            if (selectedRule.bindRole == "craft_slot") {
-                                VirtualScreenClient.tap(0.05f, 0.08f)
-                                delay(800)
-                            }
+                // 支持图片模板与文字双模滑动查找：当前屏确认已在列表页（或纯图规则）且未命中目标时，1 帧立刻触发滑动查找
+                val onListScreenForScroll = rawHit != null || step.screenText.isEmpty()
+                if (step.scrollToFind && blankTicks == 1 && onListScreenForScroll) {
+                    val scrollRes = executeScrollToFindStep(
+                        step = step,
+                        profile = profile,
+                        task = task,
+                        stageName = stageName,
+                        fallbackCraft = fallbackCraft,
+                        snapLines = snap.lines,
+                        jpeg = jpeg,
+                    )
+                    when (scrollRes) {
+                        1 -> {
+                            taps++
+                            doneRules.add(step.id)
+                            index++
+                            acted = false
+                            attempts = 0
+                            blankTicks = 0
+                            missingTicks = 0
+                            waitStartedAt = System.currentTimeMillis()
                             continue
                         }
-                        taps++
-                        // 铁闸：选中道具后必须核对右侧详情标题确为目标道具，绝不允许点偏买错材料！
-                        if (selectedRule.bindRole == "craft_slot" && selectedRule.targetText.isNotBlank()) {
-                            val verified = verifyAndEnsureCraftSelected(selectedRule, profile, task.id)
-                            if (!verified) {
-                                val msg = "制造台「${stageName.ifBlank { selectedRule.bindStation }}」点选「${selectedRule.targetText}」后右侧核对不符，已安全返回总览防买错"
-                                RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = selectedRule.id, text = "🛑 $msg")
-                                appContext?.let {
-                                    AlertNotifier.notify(it, "craft_verify_${selectedRule.bindStation}", "防买错拦截已跳过本台", msg, 5_000)
-                                }
-                                VirtualScreenClient.tap(0.05f, 0.08f)
-                                delay(800)
-                                stageBreakRequested = true
-                                continue
-                            }
-                        }
-                        doneRules.add(step.id)
-                        index++
+                        2 -> continue
+                    }
+                }
+
+                // 制造台阶段兜底自愈：若连续 6 帧认不到特勤处总览或制造台列表（如误点进干员/仓库/改枪台/市场/商城等任意子页），
+                // 自动触发回巢导航退回大厅并重进特勤处，每阶段最多自愈 2 次防死循环
+                val isStationStageNow = steps.any { it.bindStation.isNotBlank() }
+                if (isStationStageNow && blankTicks == 6 && autoHomeAttempts < 2 && !RunnerPolicy.isGameLoadingText(snap.text)) {
+                    autoHomeAttempts++
+                    val returned = navigateBackToBlacksiteIfNeeded(task.id)
+                    if (returned) {
+                        index = 0
+                        doneRules.clear()
                         acted = false
-                        attempts = 0
+                        located = false
                         blankTicks = 0
                         missingTicks = 0
                         waitStartedAt = System.currentTimeMillis()
-                        delay(500)
-                        continue
-                    } else if (step.bindRole == "craft_slot" && step.bindStation.isNotBlank()) {
-                        val msg = "制造台「${stageName.ifBlank { step.bindStation }}」滑到底未找到目标道具「${step.targetText}」，已返回总览并跳过本台"
-                        RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "↷ $msg")
-                        appContext?.let {
-                            AlertNotifier.notify(it, "craft_miss_${step.bindStation}", "跳过未找到的制造道具", msg, 5_000)
-                        }
-                        // 点左上角返回总览页，避免停在当前台列表影响后续制造台巡检
-                        VirtualScreenClient.tap(0.05f, 0.08f)
-                        delay(800)
-                        stageBreakRequested = true
+                        RunLog.record(
+                            RunLog.Kind.TASK,
+                            taskId = task.id,
+                            text = "🧭 检测到偏离特勤处，已自动回巢导航回总览并重接本台（第 $autoHomeAttempts/2 次）",
+                        )
                         continue
                     }
                 }
 
                 // 真实耗时超时检查（timeoutSec == 0 表示一直等不主动超时）
                 val now = System.currentTimeMillis()
+                // 老手机加载/检查扩展资源较慢时自动延长超时等待（总上限 5 分钟防真卡死）
+                if (RunnerPolicy.isGameLoadingText(snap.text)) {
+                    if (loadingGraceStartedAt == 0L) loadingGraceStartedAt = now
+                    if (now - loadingGraceStartedAt < 300_000L) {
+                        waitStartedAt = now
+                        _state.value = _state.value.copy(
+                            detail = "游戏正在检查扩展资源/加载中，耐心等待（已等 ${(now - loadingGraceStartedAt) / 1000}s）…",
+                        )
+                    }
+                } else {
+                    loadingGraceStartedAt = 0L
+                }
                 val elapsedSec = ((now - waitStartedAt) / 1000L).coerceAtLeast(0L)
                 val stepLimitSec = step.stepTimeoutSec.takeIf { it > 0 } ?: timeoutSec
                 if (RunnerPolicy.isTimedOut(waitStartedAt, now, stepLimitSec)) {
@@ -1471,8 +1506,8 @@ object AutomationRunner {
                                 continue
                             }
                             failedTaps++
-                            if (attempts >= maxTries || failedTaps >= 5) {
-                                pauseOnTapFailure(task, step, index, steps.size, attempts, taps)
+                            if (failedTaps >= 5) {
+                                pauseOnTapFailure(task, step, index, steps.size, failedTaps, taps)
                                 delay(300)
                                 continue
                             }
@@ -1540,8 +1575,8 @@ object AutomationRunner {
                                 continue
                             }
                             failedTaps++
-                            if (attempts >= maxTries || failedTaps >= 5) {
-                                pauseOnTapFailure(task, step, index, steps.size, attempts, taps)
+                            if (failedTaps >= 5) {
+                                pauseOnTapFailure(task, step, index, steps.size, failedTaps, taps)
                                 delay(300)
                                 continue
                             }
@@ -1786,6 +1821,29 @@ object AutomationRunner {
 
     private suspend fun actOn(hit: RuleScore, currentJpeg: ByteArray? = null): Boolean {
         val rule = hit.rule
+        // 安全演练模式铁闸：拦截一切购买/补齐/生产点击，0 哈夫币消耗、0 冷却占用，安全返回总览继续演练下一台
+        val isDryRun = appContext?.let { AppSettings.load(it).dryRunMode } == true
+        if (isDryRun) {
+            val isSpendOrProduce = rule.id.startsWith("rule_buy_") ||
+                rule.id.startsWith("rule_produce_") ||
+                rule.displayName.contains("补齐") ||
+                rule.displayName.contains("购买") ||
+                rule.displayName.contains("生产") ||
+                rule.targetText.contains("补齐") ||
+                rule.targetText.contains("购买") ||
+                rule.targetText.contains("生产")
+            if (isSpendOrProduce) {
+                val msg = "🧪 安全演练模式：已拦截「${rule.displayName}」（不花哈夫币/不占制造冷却），安全返回总览"
+                Log.i(TAG, msg)
+                RunLog.record(RunLog.Kind.TASK, ruleId = rule.id, score = hit.score, text = msg)
+                if (rule.bindStation.isNotBlank()) {
+                    VirtualScreenClient.tap(0.05f, 0.08f)
+                    delay(800)
+                    stageBreakRequested = true
+                }
+                return false
+            }
+        }
         // 自动检查手动选中的道具是否超过该制造台当前实际等级（防呆跳过，避免无效滑动）
         if (rule.bindRole == "craft_slot" && rule.bindStation.isNotBlank() && rule.targetText.isNotBlank()) {
             val ctx = appContext
@@ -1821,6 +1879,7 @@ object AutomationRunner {
         }
         RuleAct.READ_COUNTDOWN -> {
             var sec = -1L
+            var countdownRaw = ""
             if (currentJpeg != null) {
                 val full = BitmapFactory.decodeByteArray(currentJpeg, 0, currentJpeg.size)
                 if (full != null) {
@@ -1850,6 +1909,7 @@ object AutomationRunner {
                     if (crop !== full) crop.recycle()
                     full.recycle()
                     val joined = ocrLines.joinToString(" ") { it.text }
+                    countdownRaw = joined
                     sec = RunnerPolicy.parseCountdownSeconds(joined)
                     if (sec <= 0L) {
                         RunLog.record(RunLog.Kind.OCR, ruleId = rule.id, text = "⏱️ 倒计时区域 OCR 原文：「$joined」（无进行中倒计时）")
@@ -1863,7 +1923,7 @@ object AutomationRunner {
                         updateStationFinishAt(ctx, rule.bindStation, System.currentTimeMillis() + sec * 1000L)
                     }
                 }
-                RunLog.record(RunLog.Kind.ACT, ruleId = rule.id, score = hit.score, text = "⏱️ 识别到剩余时间：${sec / 3600}h${(sec % 3600) / 60}m（${sec}秒）")
+                RunLog.record(RunLog.Kind.ACT, ruleId = rule.id, score = hit.score, text = "⏱️ 识别到剩余时间：${sec / 3600}h${(sec % 3600) / 60}m（${sec}秒）[原文:$countdownRaw]")
                 if (rule.bindRole == "craft_busy") {
                     if (rule.fixedNx >= 0f && rule.fixedNy >= 0f) {
                         VirtualScreenClient.tap(rule.fixedNx, rule.fixedNy)
@@ -2147,6 +2207,377 @@ object AutomationRunner {
      * 3. 前后两屏画面变化 <= 2.5% 判定已滑到底，立即停止避免无效空滑；
      * 4. 每屏均记入 RunLog.Kind.SCROLL（页码、最像文字分数、画面变化%），便于日志排查。
      */
+    private val CRAFT_LIST_CROP = floatArrayOf(0.0f, 0.14f, 0.42f, 0.98f)
+    private val DROPDOWN_HEADER_CROP = floatArrayOf(0.17f, 0.08f, 0.34f, 0.17f)
+    private val DROPDOWN_MENU_CROP = floatArrayOf(0.17f, 0.15f, 0.34f, 0.62f)
+
+    /** 辅助：对整帧按归一化区域裁剪并运行局部 OCR（坐标自动还原为整屏 0..1） */
+    private suspend fun ocrCroppedRegion(frame: ByteArray, cropNorm: FloatArray): List<com.xiaoti.auto.ocr.OcrEngine.Line> {
+        return runCatching {
+            val bmp = BitmapFactory.decodeByteArray(frame, 0, frame.size) ?: return@runCatching emptyList()
+            try {
+                val cL = (cropNorm[0] * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+                val cT = (cropNorm[1] * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+                val cR = (cropNorm[2] * bmp.width).toInt().coerceIn(cL + 1, bmp.width)
+                val cB = (cropNorm[3] * bmp.height).toInt().coerceIn(cT + 1, bmp.height)
+                val sub = android.graphics.Bitmap.createBitmap(bmp, cL, cT, cR - cL, cB - cT)
+                try {
+                    com.xiaoti.auto.ocr.OcrEngine.recognize(sub).lines.map { ln ->
+                        val fullRect = android.graphics.Rect(
+                            ln.rect.left + cL,
+                            ln.rect.top + cT,
+                            ln.rect.right + cL,
+                            ln.rect.bottom + cT,
+                        )
+                        ln.copy(
+                            rect = fullRect,
+                            nx = (fullRect.exactCenterX() / bmp.width).coerceIn(0f, 1f),
+                            ny = (fullRect.exactCenterY() / bmp.height).coerceIn(0f, 1f),
+                        )
+                    }
+                } finally {
+                    if (!sub.isRecycled) sub.recycle()
+                }
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 在制造台列表页尝试通过顶部「全部类型」下拉框快速筛选目标分类（如技术中心→战术配件、防具台→头盔）。
+     * 命中返回目标分类名；未配置或下拉未命中则返回 null（自动回退「全部类型」极速兜底）。
+     */
+    private suspend fun tryFilterCraftCategory(
+        stationId: String,
+        itemName: String,
+        taskId: String,
+        ruleId: String,
+        resetScrollFirst: Boolean = false,
+    ): String? {
+        val label = com.xiaoti.auto.profit.ProfitRepository.resolveDropdownCategoryLabel(stationId, itemName)
+            ?: return null
+        val frame0 = VirtualScreenClient.grabFrameForOcr(85) ?: return null
+        val headerLines = ocrCroppedRegion(frame0, DROPDOWN_HEADER_CROP)
+        val normLabel = label.replace(" ", "").lowercase()
+        val alreadySelected = headerLines.any {
+            val t = it.text.replace(" ", "").lowercase()
+            t.contains(normLabel) || com.xiaoti.auto.rules.Similarity.best(label, it.text) >= 0.80f
+        }
+        if (alreadySelected) {
+            RunLog.record(RunLog.Kind.SCROLL, taskId = taskId, ruleId = ruleId, text = "🏷️ 当前已在分类「$label」中，直接查找")
+            return label
+        }
+        val headerBtn = headerLines.firstOrNull { it.text.isNotBlank() }
+        val btnX = headerBtn?.nx ?: 0.25f
+        val btnY = headerBtn?.ny ?: 0.125f
+        VirtualScreenClient.tap(btnX, btnY)
+        delay(280)
+
+        if (resetScrollFirst) {
+            repeat(3) {
+                VirtualScreenClient.swipe(0.25f, 0.23f, 0.25f, 0.54f, 220)
+                delay(160)
+            }
+        }
+
+        for (scrollTry in 0..5) {
+            val menuFrame = VirtualScreenClient.grabFrameForOcr(85) ?: break
+            val menuLines = ocrCroppedRegion(menuFrame, DROPDOWN_MENU_CROP).filter { it.ny >= 0.165f }
+            val matchedLine = menuLines.firstOrNull {
+                val t = it.text.replace(" ", "").lowercase()
+                t.contains(normLabel)
+            } ?: com.xiaoti.auto.rules.Similarity.find(label, menuLines, 0.78f)?.first
+            if (matchedLine != null) {
+                VirtualScreenClient.tap(matchedLine.nx, matchedLine.ny)
+                RunLog.record(
+                    RunLog.Kind.SCROLL,
+                    taskId = taskId,
+                    ruleId = ruleId,
+                    text = "🏷️ 已筛选分类「$label」（识别：${matchedLine.text}），大幅缩减列表范围",
+                )
+                delay(320)
+                return label
+            }
+            if (scrollTry < 5) {
+                VirtualScreenClient.swipe(0.25f, 0.54f, 0.25f, 0.22f, 260)
+                delay(240)
+            }
+        }
+
+        // 未找到对应分类，收起下拉菜单并回退全部类型兜底
+        VirtualScreenClient.tap(btnX, btnY)
+        delay(220)
+        return null
+    }
+
+    /** 尝试把制造台顶部筛选下拉框复位回「全部类型」（备选道具无法按分类命中时兜底） */
+    private suspend fun resetCraftCategoryToAll(taskId: String, ruleId: String) {
+        val frame0 = VirtualScreenClient.grabFrameForOcr(85) ?: return
+        val headerLines = ocrCroppedRegion(frame0, DROPDOWN_HEADER_CROP)
+        if (headerLines.any { it.text.contains("全部") }) return
+        val btnX = headerLines.firstOrNull()?.nx ?: 0.25f
+        val btnY = headerLines.firstOrNull()?.ny ?: 0.125f
+        VirtualScreenClient.tap(btnX, btnY)
+        delay(260)
+        repeat(4) {
+            VirtualScreenClient.swipe(0.25f, 0.23f, 0.25f, 0.54f, 220)
+            delay(150)
+        }
+        val menuFrame = VirtualScreenClient.grabFrameForOcr(85) ?: return
+        val menuLines = ocrCroppedRegion(menuFrame, DROPDOWN_MENU_CROP).filter { it.ny >= 0.165f }
+        val allBtn = menuLines.firstOrNull { it.text.contains("全部") }
+        if (allBtn != null) {
+            VirtualScreenClient.tap(allBtn.nx, allBtn.ny)
+            RunLog.record(RunLog.Kind.SCROLL, taskId = taskId, ruleId = ruleId, text = "🏷️ 已复位筛选为「全部类型」进行兜底查找")
+            delay(300)
+        } else {
+            VirtualScreenClient.tap(btnX, btnY)
+            delay(200)
+        }
+    }
+
+    /** 快速反向大滑回列表顶部（未启用分类筛选时，顺延备选道具前复位） */
+    private suspend fun scrollCraftListBackToTop(rule: ScreenRule) {
+        val fastTopRule = rule.copy(scrollStrength = com.xiaoti.auto.rules.ScrollStrength.STRONG)
+        repeat(5) {
+            performDirectedSwipe(fastTopRule, reverse = true)
+            delay(180)
+        }
+        delay(220)
+    }
+
+    /** 对当前第 0 屏（左侧列表裁剪区）做一次即时 OCR 命中检测，常用于分类筛选后 0 滑动秒中 */
+    private suspend fun probeCraftCurrentScreen(
+        searchRule: ScreenRule,
+        profile: AppProfile,
+    ): RuleScore? {
+        val frame = VirtualScreenClient.grabFrameForOcr(90) ?: return null
+        val snap = Analyzer.analyze(frame, profile, listOf(searchRule), ocrCropNorm = CRAFT_LIST_CROP)
+        return snap.hits.firstOrNull {
+            it.rule.id == searchRule.id && (searchRule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
+        }
+    }
+
+    /**
+     * 执行单步滑动查找 + 分类筛选 + 备选顺延 + 点击后防买错核对铁闸。
+     * 返回值：1 = 命中点击且核对通过（推进下一步）；2 = 已触发跳过/返回（直接 continue）；0 = 未处理。
+     */
+    private suspend fun executeScrollToFindStep(
+        step: ScreenRule,
+        profile: AppProfile,
+        task: Task,
+        stageName: String,
+        fallbackCraft: Map<String, String>,
+        snapLines: List<com.xiaoti.auto.ocr.OcrEngine.Line>,
+        jpeg: ByteArray,
+    ): Int {
+        val isCraftSlot = step.bindRole == "craft_slot" && step.bindStation.isNotBlank() && step.targetText.isNotBlank()
+        var appliedCategory: String? = null
+        var foundHit: RuleScore? = null
+
+        if (isCraftSlot) {
+            appliedCategory = tryFilterCraftCategory(step.bindStation, step.targetText, task.id, step.id)
+            // 筛选分类后，页面顶部不再显示「全部类型」，改用目标道具名作为 screenText 配合左侧列表局部 OCR 精准命中
+            val searchRule = if (appliedCategory != null) step.copy(screenText = listOf(step.targetText)) else step
+            if (appliedCategory != null) {
+                foundHit = probeCraftCurrentScreen(searchRule, profile)
+                if (foundHit != null) {
+                    RunLog.record(
+                        RunLog.Kind.SCROLL,
+                        taskId = task.id,
+                        ruleId = step.id,
+                        score = foundHit.score,
+                        text = "⚡ 分类「$appliedCategory」首屏秒中「${step.targetText}」（0 次滑动）",
+                    )
+                }
+            }
+            if (foundHit == null) {
+                foundHit = scrollToFindHit(
+                    rule = searchRule,
+                    profile = profile,
+                    initialOcrLines = if (appliedCategory != null) emptyList() else snapLines,
+                    categoryTag = appliedCategory.orEmpty(),
+                    useCraftListCrop = true,
+                )
+            }
+        } else {
+            foundHit = scrollToFindHit(step, profile, snapLines)
+        }
+
+        if (foundHit == null && step.bindRole == "craft_slot" && step.bindStation.isNotBlank()) {
+            val backupItem = fallbackCraft[step.bindStation].orEmpty().trim()
+            if (backupItem.isNotBlank() && !backupItem.equals(step.targetText, ignoreCase = true)) {
+                RunLog.record(
+                    RunLog.Kind.SCROLL,
+                    taskId = task.id,
+                    ruleId = step.id,
+                    text = "↷ 未找到首选道具「${step.targetText}」，自动顺延尝试备选「$backupItem」",
+                )
+                val backupRule = applyCraftItemToSlot(step, backupItem)
+                val backupCategory = tryFilterCraftCategory(
+                    stationId = step.bindStation,
+                    itemName = backupItem,
+                    taskId = task.id,
+                    ruleId = step.id,
+                    resetScrollFirst = appliedCategory != null,
+                )
+                if (backupCategory == null) {
+                    if (appliedCategory != null) {
+                        resetCraftCategoryToAll(task.id, step.id)
+                    } else {
+                        scrollCraftListBackToTop(backupRule)
+                    }
+                }
+                val backupSearchRule = if (backupCategory != null) backupRule.copy(screenText = listOf(backupRule.targetText)) else backupRule
+                foundHit = probeCraftCurrentScreen(backupSearchRule, profile)
+                    ?: scrollToFindHit(
+                        rule = backupSearchRule,
+                        profile = profile,
+                        categoryTag = backupCategory.orEmpty(),
+                        useCraftListCrop = true,
+                    )
+            }
+        }
+        val selectedRule = foundHit?.rule ?: step
+        if (foundHit != null) {
+            val tappedOk = actOn(foundHit, jpeg)
+            if (stageBreakRequested || !tappedOk) {
+                if (selectedRule.bindRole == "craft_slot") {
+                    VirtualScreenClient.tap(0.05f, 0.08f)
+                    delay(800)
+                }
+                return 2
+            }
+            if (selectedRule.bindRole == "craft_slot" && selectedRule.targetText.isNotBlank()) {
+                val verified = verifyAndEnsureCraftSelected(selectedRule, profile, task.id)
+                if (!verified) {
+                    val msg = "制造台「${stageName.ifBlank { selectedRule.bindStation }}」点选「${selectedRule.targetText}」后右侧核对不符，已安全返回总览防买错"
+                    RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = selectedRule.id, text = "🛑 $msg")
+                    appContext?.let {
+                        AlertNotifier.notify(it, "craft_verify_${selectedRule.bindStation}", "防买错拦截已跳过本台", msg, 5_000)
+                    }
+                    VirtualScreenClient.tap(0.05f, 0.08f)
+                    delay(800)
+                    stageBreakRequested = true
+                    return 2
+                }
+            }
+            delay(500)
+            return 1
+        } else if (step.bindRole == "craft_slot" && step.bindStation.isNotBlank()) {
+            val msg = "制造台「${stageName.ifBlank { step.bindStation }}」滑到底未找到目标道具「${step.targetText}」，已返回总览并跳过本台"
+            RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "↷ $msg")
+            appContext?.let {
+                AlertNotifier.notify(it, "craft_miss_${step.bindStation}", "跳过未找到的制造道具", msg, 5_000)
+            }
+            VirtualScreenClient.tap(0.05f, 0.08f)
+            delay(800)
+            stageBreakRequested = true
+            return 2
+        }
+        return 0
+    }
+
+    /** 判断当前画面是否明显偏离到了特勤处之外（大厅/模式选择/特战干员等），用于阻止 acted 误判正常切页 */
+    private fun isStrayedOutsideBlacksite(fullText: String): Boolean {
+        if (fullText.isBlank()) return false
+        val inBlacksiteOrCraft = fullText.contains("升级制造") ||
+            fullText.contains("全部类型") ||
+            fullText.contains("一键补齐") ||
+            fullText.contains("获得奖励") ||
+            fullText.contains("点击空白跳过")
+        if (inBlacksiteOrCraft) return false
+        return fullText.contains("行前备战") ||
+            fullText.contains("前往游玩") ||
+            fullText.contains("特战干员") ||
+            fullText.contains("改枪台") ||
+            (fullText.contains("仓库") && fullText.contains("交易行"))
+    }
+
+    private fun isBlacksiteOverview(lines: List<com.xiaoti.auto.ocr.OcrEngine.Line>): Boolean =
+        com.xiaoti.auto.rules.Similarity.find("升级制造", lines, 0.65f) != null ||
+            (com.xiaoti.auto.rules.Similarity.find("技术中心", lines, 0.65f) != null &&
+                com.xiaoti.auto.rules.Similarity.find("防具台", lines, 0.65f) != null)
+
+    /**
+     * 人工接管恢复或中途偏离后的自动回巢导航（参考 MAA 状态路由思路）：
+     * - 已在制造台详情页（全部类型/一键补齐）：首帧直接返回 false，原地衔接继续；
+     * - 已在特勤处总览页（升级制造）：返回 true，重置本台指针从头衔接；
+     * - 在大厅（看到「特勤处」）：点击「特勤处」并补检最多 2 帧确认已进入总览页；
+     * - 在仓库/交易行等其他二级界面：自动点左上角返回，最多回退 8 步直到回到总览页。
+     */
+    private suspend fun navigateBackToBlacksiteIfNeeded(taskId: String): Boolean {
+        suspend fun grabOcrLines(): List<com.xiaoti.auto.ocr.OcrEngine.Line> {
+            val frame = VirtualScreenClient.grabFrameForOcr(85) ?: return emptyList()
+            return runCatching {
+                val bmp = BitmapFactory.decodeByteArray(frame, 0, frame.size) ?: return@runCatching emptyList()
+                try {
+                    com.xiaoti.auto.ocr.OcrEngine.recognize(bmp).lines
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        for (stepIdx in 1..8) {
+            val lines = grabOcrLines()
+            if (lines.isEmpty()) {
+                delay(400)
+                continue
+            }
+            val fullText = lines.joinToString(" ") { it.text }
+            if (isBlacksiteOverview(lines)) return true
+
+            val inCraftDetail = stepIdx == 1 && (
+                com.xiaoti.auto.rules.Similarity.find("全部类型", lines, 0.70f) != null ||
+                    com.xiaoti.auto.rules.Similarity.find("一键补齐", lines, 0.70f) != null
+                )
+            if (inCraftDetail) return false
+
+            val hazardBtn = com.xiaoti.auto.rules.Similarity.find("前往游玩", lines, 0.70f)?.first
+            if (hazardBtn != null) {
+                VirtualScreenClient.tap(hazardBtn.nx, hazardBtn.ny)
+                RunLog.record(
+                    RunLog.Kind.ACT,
+                    taskId = taskId,
+                    text = "🧭 自动回巢：在模式选择页点击「前往游玩」(${"%.2f".format(hazardBtn.nx)}, ${"%.2f".format(hazardBtn.ny)})",
+                )
+                delay(950)
+                continue
+            }
+
+            val bottomCenterLines = lines.filter { it.nx in 0.34f..0.56f && it.ny >= 0.80f }
+            val blacksiteBtn = com.xiaoti.auto.rules.Similarity.find("特勤处", bottomCenterLines.ifEmpty { lines }, 0.70f)?.first
+            if (blacksiteBtn != null && !fullText.contains("进入特勤处")) {
+                VirtualScreenClient.tap(blacksiteBtn.nx, blacksiteBtn.ny)
+                RunLog.record(
+                    RunLog.Kind.ACT,
+                    taskId = taskId,
+                    text = "🧭 自动回巢：在大厅点击「特勤处」(${"%.2f".format(blacksiteBtn.nx)}, ${"%.2f".format(blacksiteBtn.ny)})",
+                )
+                // 点完「特勤处」后多给 2 帧确认是否已进入总览页，避免刚好用完循环步数误返 false
+                repeat(2) {
+                    delay(650)
+                    if (isBlacksiteOverview(grabOcrLines())) return true
+                }
+                continue
+            }
+
+            // 仓库/其他二级界面：点左上角返回键退回上一层
+            VirtualScreenClient.tap(0.05f, 0.08f)
+            RunLog.record(
+                RunLog.Kind.ACT,
+                taskId = taskId,
+                text = "🧭 自动回巢：第 $stepIdx 次点左上角返回尝试回到特勤处总览",
+            )
+            delay(550)
+        }
+        // 循环结束前补查最后一帧，防止最后一步刚切进总览页却返回 false
+        delay(500)
+        return isBlacksiteOverview(grabOcrLines())
+    }
+
     /**
      * 选品后防买错铁闸：
      * 点击左侧列表道具后，核对右侧详情面板顶部（x=0.28..0.95, y=0.05..0.55）显示的标题是否确为目标道具。
@@ -2161,7 +2592,7 @@ object AutomationRunner {
         val wanted = rule.targetText.trim()
         if (wanted.isBlank()) return true
         for (attempt in 0..2) {
-            delay(450)
+            delay(380)
             val frame = VirtualScreenClient.grabFrameForOcr(90) ?: continue
             val ocrLines = runCatching {
                 val bmp = BitmapFactory.decodeByteArray(frame, 0, frame.size) ?: return@runCatching emptyList()
@@ -2225,14 +2656,19 @@ object AutomationRunner {
         rule: ScreenRule,
         profile: AppProfile,
         initialOcrLines: List<com.xiaoti.auto.ocr.OcrEngine.Line> = emptyList(),
+        categoryTag: String = "",
+        useCraftListCrop: Boolean = false,
     ): RuleScore? {
         val rounds = if (rule.bindRole == "craft_slot") {
-            rule.scrollTimes.coerceIn(16, 24)
+            rule.scrollTimes.coerceIn(35, 45)
         } else {
             rule.scrollTimes.coerceIn(1, 20)
         }
+        val cropNorm = if (useCraftListCrop) CRAFT_LIST_CROP else null
         val ctx = appContext
-        val remembered = ctx?.let { ProgressStore.loadScrollPos(it, profile.packageName, rule.id) } ?: 0
+        val baseKey = if (rule.targetText.isNotBlank()) "${rule.id}_${rule.targetText.trim()}" else rule.id
+        val scrollCacheKey = if (categoryTag.isNotBlank()) "${baseKey}_$categoryTag" else baseKey
+        val remembered = ctx?.let { ProgressStore.loadScrollPos(it, profile.packageName, scrollCacheKey) } ?: 0
 
         fun extractScrollTexts(lines: List<com.xiaoti.auto.ocr.OcrEngine.Line>): List<String> {
             val filtered = when {
@@ -2253,12 +2689,12 @@ object AutomationRunner {
             RunLog.record(RunLog.Kind.SCROLL, ruleId = rule.id, text = "${rule.displayName} · 位置记忆：直奔第 $remembered 屏")
             repeat(remembered) {
                 performDirectedSwipe(rule, reverse = false)
-                delay(420)
+                delay(240)
             }
-            delay(650)
+            delay(360)
             val jpeg = VirtualScreenClient.grabFrameForOcr(90)
             if (jpeg != null) {
-                val snap = Analyzer.analyze(jpeg, profile, listOf(rule))
+                val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
                 val hit = snap.hits.firstOrNull {
                     it.rule.id == rule.id && (rule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
                 }
@@ -2267,23 +2703,23 @@ object AutomationRunner {
                     return hit
                 }
             }
-            ctx?.let { ProgressStore.clearScrollPos(it, profile.packageName, rule.id) }
+            ctx?.let { ProgressStore.clearScrollPos(it, profile.packageName, scrollCacheKey) }
             repeat(remembered + 1) {
                 performDirectedSwipe(rule, reverse = true)
-                delay(240)
+                delay(180)
             }
-            delay(300)
+            delay(240)
         }
 
         var prevJpeg = VirtualScreenClient.grabFrameForOcr(75)
         var prevOcrTexts = extractScrollTexts(initialOcrLines)
         for (page in 1..rounds) {
             performDirectedSwipe(rule, reverse = false)
-            delay(480)
+            delay(280)
             val jpeg = VirtualScreenClient.grabFrameForOcr(90) ?: continue
             val diffPct = computeFrameDiffPercent(prevJpeg, jpeg, rule)
             prevJpeg = jpeg
-            val snap = Analyzer.analyze(jpeg, profile, listOf(rule))
+            val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
             val currOcrTexts = extractScrollTexts(snap.lines)
             val ocrOverlap = RunnerPolicy.ocrLineOverlapRatio(prevOcrTexts, currOcrTexts)
             prevOcrTexts = currOcrTexts
@@ -2293,7 +2729,7 @@ object AutomationRunner {
             val bestScore = snap.top?.score ?: 0f
             val overlapDesc = if (ocrOverlap >= 0f) " · 文字重合 ${"%.0f".format(ocrOverlap * 100)}%" else ""
             if (hit != null) {
-                ctx?.let { ProgressStore.saveScrollPos(it, profile.packageName, rule.id, page) }
+                ctx?.let { ProgressStore.saveScrollPos(it, profile.packageName, scrollCacheKey, page) }
                 RunLog.record(
                     RunLog.Kind.SCROLL,
                     ruleId = rule.id,

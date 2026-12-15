@@ -723,10 +723,17 @@ private fun RunSettingsSubPage(
         }
         LspDivider(indentStart = 16.dp)
         LspSwitchRow(
-            title = "运行期间自动静音游戏媒体音",
-            summary = "后台挂机时静音媒体音量，结束后自动恢复原音量",
+            title = "仅对后台游戏单独静音",
+            summary = "后台挂机时仅静音游戏且不抢音频焦点（不影响主屏刷视频/听歌），结束后自动恢复",
             checked = settings.muteDuringRun,
             onCheckedChange = { onSettingsChange(settings.copy(muteDuringRun = it)) },
+        )
+        LspDivider(indentStart = 16.dp)
+        LspSwitchRow(
+            title = "安全演练模式（不真实购买/生产）",
+            summary = "完整演练导航、分类筛选与选品核对，但在确认购买与生产前自动拦截返回（0 哈夫币/0 冷却测试）",
+            checked = settings.dryRunMode,
+            onCheckedChange = { onSettingsChange(settings.copy(dryRunMode = it)) },
         )
     }
 }
@@ -939,13 +946,33 @@ private fun AboutSettingsSubPage(context: Context) {
             },
         )
         LspDivider(indentStart = 64.dp)
+        var checkingUpdate by remember { mutableStateOf(false) }
+        val updateScope = rememberCoroutineScope()
         LspPreferenceRow(
-            title = "查看更新（Releases）",
-            summary = "下载最新稳定版 APK 与更新日志",
+            title = if (checkingUpdate) "正在检查更新…" else "检查更新",
+            summary = "从 GitHub Releases 自动对比最新版本",
             icon = Icons.Filled.Refresh,
+            badge = if (checkingUpdate) "检查中" else "检查",
+            badgeColor = c.primaryContainer,
+            badgeTextColor = c.onPrimaryContainer,
             onClick = {
-                runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/yuctrlv/XiaoTI/releases")))
+                if (checkingUpdate) return@LspPreferenceRow
+                checkingUpdate = true
+                updateScope.launch {
+                    val res = com.xiaoti.auto.settings.UpdateChecker.checkNow(context)
+                    checkingUpdate = false
+                    when (res) {
+                        is com.xiaoti.auto.settings.UpdateChecker.CheckResult.HasUpdate -> Unit
+                        is com.xiaoti.auto.settings.UpdateChecker.CheckResult.UpToDate -> {
+                            Toast.makeText(context, "当前已是最新版本（${res.currentVersion}）", Toast.LENGTH_SHORT).show()
+                        }
+                        is com.xiaoti.auto.settings.UpdateChecker.CheckResult.Failed -> {
+                            Toast.makeText(context, "检查失败：${res.reason}，正在打开 Releases 页面", Toast.LENGTH_LONG).show()
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(com.xiaoti.auto.settings.UpdateChecker.RELEASES_PAGE_URL)))
+                            }
+                        }
+                    }
                 }
             },
         )

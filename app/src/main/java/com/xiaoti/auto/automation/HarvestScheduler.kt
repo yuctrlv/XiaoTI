@@ -240,6 +240,8 @@ class HarvestForegroundService : Service() {
     private suspend fun runScheduledHarvest() {
         val ctx = applicationContext
         val settings = AppSettings.load(ctx)
+        RunLog.init(ctx, settings.runLog)
+        com.xiaoti.auto.profit.ProfitRepository.init(ctx)
         if (!settings.scheduleEnabled) return
 
         // 1. 锁屏防呆：锁屏状态下部分机型禁止后台拉起副屏，挂起等待解锁桌面后自动补跑
@@ -283,7 +285,18 @@ class HarvestForegroundService : Service() {
             AlertNotifier.notify(ctx, "sched_shizuku", "定时收菜未启动", "Shizuku 尚未就绪，解锁后可自动补跑")
             return
         }
-        delay(500)
+        // 轮询等待 UserService 真正连接就绪（最多 5 秒），防止冷启动连接较慢导致建屏落空
+        var waitedMs = 0L
+        while (!VirtualScreenClient.state.value.connected && waitedMs < 5_000L) {
+            delay(200)
+            waitedMs += 200
+        }
+        if (!VirtualScreenClient.state.value.connected) {
+            HarvestScheduler.setOverduePending(ctx, true)
+            RunLog.record(RunLog.Kind.SYS, text = "定时收菜受限：UserService 5 秒内未连上，已挂起等待解锁补跑")
+            AlertNotifier.notify(ctx, "sched_shizuku", "定时收菜未启动", "副屏服务连接超时，解锁后可自动补跑")
+            return
+        }
 
         val cfg = VirtualDisplayConfig.load(ctx)
         if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
@@ -314,8 +327,7 @@ class HarvestForegroundService : Service() {
         }
 
         if (settings.killOnClose) {
-            VirtualScreenClient.forceStopPackage(profile.packageName)
-            VirtualScreenClient.destroyDisplay()
+            VirtualScreenClient.destroyDisplayAndStop(profile.packageName)
         }
 
         val countdownNextMs = AutomationRunner.countdownScheduledTriggerMs()

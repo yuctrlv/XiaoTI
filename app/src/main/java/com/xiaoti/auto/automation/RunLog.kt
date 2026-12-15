@@ -147,6 +147,7 @@ object RunLog {
         io.execute {
             runCatching { file()?.delete() }
             runCatching { file()?.createNewFile() }
+            runCatching { externalMirrorFile()?.delete() }
             appContext?.let { ErrorSnapshotStore.clear(it) }
         }
         record(Kind.SYS, text = "日志已清空")
@@ -173,6 +174,9 @@ object RunLog {
     fun formatTime(at: Long): String = clock.format(Date(at))
 
     private fun file(): File? = appContext?.let { File(it.filesDir, FILE_NAME) }
+
+    /** 外部应用专属目录镜像（/sdcard/Android/data/com.xiaoti.auto/files/run.log），无需权限且方便 adb 排查 */
+    private fun externalMirrorFile(): File? = appContext?.getExternalFilesDir(null)?.let { File(it, FILE_NAME) }
 
     /**
      * 文件里存的不是给人看的那行，而是带 epoch 的稳定格式：
@@ -255,6 +259,13 @@ object RunLog {
                     f.renameTo(old)
                 }
                 f.appendText(fileLine(e) + "\n")
+            }
+            val mirror = externalMirrorFile() ?: return@execute
+            runCatching {
+                if (mirror.length() > MAX_FILE_BYTES) {
+                    mirror.writeText("")
+                }
+                mirror.appendText(line(e) + "\n")
             }
         }
     }
