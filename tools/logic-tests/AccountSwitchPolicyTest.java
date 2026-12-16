@@ -1,0 +1,182 @@
+import com.xiaoti.auto.account.AccountSwitchPolicy;
+import com.xiaoti.auto.account.AccountSwitchPolicy.AccountScreen;
+import com.xiaoti.auto.account.AccountSwitchPolicy.NormPoint;
+import com.xiaoti.auto.account.AccountSwitchPolicy.NormRect;
+import com.xiaoti.auto.account.AccountSwitchPolicy.OcrBox;
+import com.xiaoti.auto.account.AccountSwitchPolicy.QqAccountEntry;
+import com.xiaoti.auto.account.AccountSwitchPolicy.ScreenDetection;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * 纯 JVM 逻辑单元测试（零 Android 依赖）：验证多号轮换识图规则与安全护栏。
+ * 注意：全部测试数据均为脱敏构造数据，不含任何真实账号信息。
+ */
+public class AccountSwitchPolicyTest {
+    private static int passed = 0;
+
+    private static void check(String name, boolean cond) {
+        if (!cond) {
+            throw new AssertionError("FAILED: " + name);
+        }
+        passed++;
+        System.out.println("PASS: " + name);
+    }
+
+    private static OcrBox box(String text, float l, float t, float r, float b) {
+        return new OcrBox(text, l, t, r, b);
+    }
+
+    public static void main(String[] args) {
+        AccountSwitchPolicy P = AccountSwitchPolicy.INSTANCE;
+
+        // ── 1. 游戏登录页识别（含协议长句中的「同意」不误判为授权按钮） ──
+        List<OcrBox> loginBoxes = Arrays.asList(
+            box("微信登录", 0.35f, 0.75f, 0.49f, 0.82f),
+            box("QQ登录", 0.51f, 0.75f, 0.65f, 0.82f),
+            box("我已详细阅读并同意腾讯游戏许可及服务协议", 0.32f, 0.84f, 0.70f, 0.87f)
+        );
+        ScreenDetection loginDet = P.classifyScreen(loginBoxes);
+        check("login page classified accurately",
+            loginDet.getScreen() == AccountScreen.LOGIN_PAGE);
+        check("login page finds QQ login & agreement checkbox target",
+            loginDet.target(AccountSwitchPolicy.KEY_QQ_LOGIN) != null
+                && loginDet.target(AccountSwitchPolicy.KEY_AGREEMENT_CHECKBOX) != null);
+        NormRect cbRect = P.computeAgreementCheckboxRect(loginBoxes);
+        check("agreement checkbox lies to the left of agreement text",
+            cbRect != null && cbRect.getRight() < 0.32f && cbRect.getLeft() > 0.25f);
+        check("checkbox brightness threshold distinguishes unchecked vs checked",
+            !P.isCheckboxCheckedByBrightness(0.01f) && P.isCheckboxCheckedByBrightness(0.12f));
+
+        // ── 2. QQ 授权确认首页（新机型悬浮小窗） ──
+        List<OcrBox> authBoxes = Arrays.asList(
+            box("三角洲行动 申请使用", 0.41f, 0.41f, 0.52f, 0.44f),
+            box("你的QQ头像、昵称和朋友关系", 0.41f, 0.45f, 0.56f, 0.48f),
+            box("同意", 0.48f, 0.69f, 0.52f, 0.73f),
+            box("切换账号", 0.48f, 0.75f, 0.52f, 0.78f),
+            // 背景透出的登录页文字，不能干扰授权页识别
+            box("微信登录", 0.35f, 0.75f, 0.40f, 0.82f)
+        );
+        ScreenDetection authDet = P.classifyScreen(authBoxes);
+        check("QQ auth confirm page prioritized over background login text",
+            authDet.getScreen() == AccountScreen.QQ_AUTH_CONFIRM
+                && authDet.target(AccountSwitchPolicy.KEY_AGREE) != null
+                && authDet.target(AccountSwitchPolicy.KEY_SWITCH_ACCOUNT) != null);
+
+        // ── 3. QQ 账号选择列表页（覆盖在授权页下半部） ──
+        List<OcrBox> pickerFloating = Arrays.asList(
+            box("三角洲行动 申请使用", 0.41f, 0.41f, 0.52f, 0.44f),
+            box("选择要登录的账号", 0.40f, 0.53f, 0.48f, 0.56f),
+            box("添加账号", 0.55f, 0.53f, 0.60f, 0.56f)
+        );
+        ScreenDetection pickerDet = P.classifyScreen(pickerFloating);
+        check("QQ account picker prioritized over auth confirm",
+            pickerDet.getScreen() == AccountScreen.QQ_ACCOUNT_PICKER);
+        NormRect floatCrop = P.computeAccountListCropRect(pickerFloating);
+        check("floating window dynamic crop fits narrow modal width",
+            floatCrop != null && floatCrop.getLeft() >= 0.35f && floatCrop.getRight() <= 0.65f);
+
+        // ── 4. 老机型全屏铺开：动态锚点尺子自动变宽 ──
+        List<OcrBox> pickerFullscreen = Arrays.asList(
+            box("三角洲行动 申请使用", 0.10f, 0.20f, 0.40f, 0.25f),
+            box("选择要登录的账号", 0.08f, 0.42f, 0.32f, 0.47f),
+            box("添加账号", 0.78f, 0.42f, 0.92f, 0.47f)
+        );
+        NormRect fullCrop = P.computeAccountListCropRect(pickerFullscreen);
+        check("old device fullscreen dynamic crop expands to full width",
+            fullCrop != null && fullCrop.getLeft() <= 0.08f && fullCrop.getRight() >= 0.92f
+                && fullCrop.getWidth() > floatCrop.getWidth() * 2.5f);
+
+        // ── 5. QQ 账号列表解析 + 安全避开最右侧「×」按钮 ──
+        List<OcrBox> listCropBoxes = Arrays.asList(
+            box("甲", 0.44f, 0.59f, 0.46f, 0.61f),
+            box("100010001", 0.44f, 0.615f, 0.50f, 0.635f),
+            box("×", 0.58f, 0.60f, 0.59f, 0.62f),
+            box("测试小号B", 0.44f, 0.66f, 0.51f, 0.68f),
+            box("20002O002", 0.44f, 0.685f, 0.50f, 0.705f), // 故意混入字母 O 测试纠偏
+            box("测试三号", 0.44f, 0.73f, 0.51f, 0.75f),
+            box("300030003", 0.44f, 0.755f, 0.50f, 0.775f)
+        );
+        List<QqAccountEntry> entries = P.parseQqAccountEntries(listCropBoxes, floatCrop);
+        check("parsed 3 QQ account entries with single-char nickname & O->0 fix",
+            entries.size() == 3
+                && "100010001".equals(entries.get(0).getQqNumber())
+                && "甲".equals(entries.get(0).getNickname())
+                && "200020002".equals(entries.get(1).getQqNumber())
+                && "测试小号B".equals(entries.get(1).getNickname())
+                && "300030003".equals(entries.get(2).getQqNumber()));
+        float safeMaxX = floatCrop.getLeft() + floatCrop.getWidth() * 0.62f;
+        for (QqAccountEntry e : entries) {
+            check("tap point stays safely left of delete X button for " + e.getQqNumber(),
+                e.getTapPoint().getNx() <= safeMaxX + 0.0001f);
+        }
+        check("findTargetQqAccount exact match works",
+            P.findTargetQqAccount(entries, "200020002") != null);
+        check("findTargetQqAccount unique last-6-digits fallback works",
+            P.findTargetQqAccount(entries, "999030003") != null);
+
+        // 后 6 位冲突时绝不误选
+        List<QqAccountEntry> dupSuffix = Arrays.asList(
+            new QqAccountEntry("111234567", "A", new NormPoint(0.45f, 0.6f), box("111234567", 0.44f, 0.6f, 0.5f, 0.62f)),
+            new QqAccountEntry("222234567", "B", new NormPoint(0.45f, 0.7f), box("222234567", 0.44f, 0.7f, 0.5f, 0.72f))
+        );
+        check("findTargetQqAccount refuses ambiguous suffix match",
+            P.findTargetQqAccount(dupSuffix, "999234567") == null);
+
+        // ── 6. QQ 二次信息授权页 ──
+        List<OcrBox> secondaryBoxes = Arrays.asList(
+            box("QQ 申请使用", 0.42f, 0.28f, 0.50f, 0.31f),
+            box("你在三角洲行动的以下信息", 0.41f, 0.32f, 0.56f, 0.35f),
+            box("游戏账号信息", 0.41f, 0.41f, 0.48f, 0.44f),
+            box("同意", 0.48f, 0.67f, 0.52f, 0.71f),
+            box("拒绝", 0.48f, 0.73f, 0.52f, 0.77f)
+        );
+        ScreenDetection secDet = P.classifyScreen(secondaryBoxes);
+        check("QQ secondary auth classified accurately",
+            secDet.getScreen() == AccountScreen.QQ_SECONDARY_AUTH
+                && secDet.target(AccountSwitchPolicy.KEY_AGREE) != null);
+
+        // ── 7. 游戏大厅 + CN UID 解析（剥离实时时间戳） ──
+        List<OcrBox> lobbyBoxes = Arrays.asList(
+            box("特勤处", 0.33f, 0.90f, 0.38f, 0.94f),
+            box("行前备战", 0.80f, 0.84f, 0.96f, 0.95f),
+            box("设置", 0.96f, 0.06f, 0.99f, 0.09f)
+        );
+        ScreenDetection lobbyDet = P.classifyScreen(lobbyBoxes);
+        check("game lobby classified with top-right settings target",
+            lobbyDet.getScreen() == AccountScreen.GAME_LOBBY
+                && lobbyDet.target(AccountSwitchPolicy.KEY_SETTINGS) != null);
+        check("CN UID strips trailing timestamp suffix",
+            "123456789012345678901".equals(
+                P.parseCnUid(Collections.singletonList("CN UID:123456789012345678901_202612161442"))));
+        check("CN UID fallback works without CN prefix",
+            "123456789012345678901".equals(
+                P.parseCnUid(Collections.singletonList("123456789012345678901_202612161442"))));
+
+        // ── 8. 设置页 & 退出登录二次确认弹窗 ──
+        List<OcrBox> settingsBoxes = Arrays.asList(
+            box("模式切换", 0.02f, 0.12f, 0.12f, 0.16f),
+            box("基础设置", 0.02f, 0.22f, 0.12f, 0.26f),
+            box("退出登录", 0.88f, 0.90f, 0.98f, 0.95f)
+        );
+        ScreenDetection setDet = P.classifyScreen(settingsBoxes);
+        check("game settings classified with logout target",
+            setDet.getScreen() == AccountScreen.GAME_SETTINGS
+                && setDet.target(AccountSwitchPolicy.KEY_LOGOUT) != null);
+
+        List<OcrBox> logoutConfirmBoxes = Arrays.asList(
+            box("模式切换", 0.02f, 0.12f, 0.12f, 0.16f),
+            box("确定退出登录?", 0.45f, 0.40f, 0.55f, 0.44f),
+            box("取消", 0.36f, 0.66f, 0.44f, 0.71f),
+            box("确认", 0.56f, 0.66f, 0.64f, 0.71f)
+        );
+        ScreenDetection confirmDet = P.classifyScreen(logoutConfirmBoxes);
+        check("logout confirm dialog prioritized over settings page",
+            confirmDet.getScreen() == AccountScreen.LOGOUT_CONFIRM
+                && confirmDet.target(AccountSwitchPolicy.KEY_CONFIRM) != null);
+
+        System.out.println("\nALL " + passed + " ACCOUNT SWITCH POLICY TESTS PASSED.");
+    }
+}
