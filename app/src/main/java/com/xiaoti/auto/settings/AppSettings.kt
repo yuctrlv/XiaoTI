@@ -221,7 +221,7 @@ object AppSettings {
         )
     }
 
-    private fun parseStations(raw: String?): List<DfmStationConfig> {
+    internal fun parseStations(raw: String?): List<DfmStationConfig> {
         if (raw.isNullOrBlank()) return defaultDfmStations()
         return runCatching {
             val arr = org.json.JSONArray(raw)
@@ -278,7 +278,7 @@ object AppSettings {
         }.getOrDefault(defaultDfmStations())
     }
 
-    private fun encodeStations(list: List<DfmStationConfig>): String {
+    internal fun encodeStations(list: List<DfmStationConfig>): String {
         val arr = org.json.JSONArray()
         list.forEach { st ->
             val itemsArr = org.json.JSONArray()

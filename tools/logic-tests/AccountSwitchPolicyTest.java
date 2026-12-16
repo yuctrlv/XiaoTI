@@ -1,3 +1,5 @@
+import com.xiaoti.auto.account.AccountProfile;
+import com.xiaoti.auto.account.AccountProfilePolicy;
 import com.xiaoti.auto.account.AccountSwitchPolicy;
 import com.xiaoti.auto.account.AccountSwitchPolicy.AccountScreen;
 import com.xiaoti.auto.account.AccountSwitchPolicy.NormPoint;
@@ -5,9 +7,13 @@ import com.xiaoti.auto.account.AccountSwitchPolicy.NormRect;
 import com.xiaoti.auto.account.AccountSwitchPolicy.OcrBox;
 import com.xiaoti.auto.account.AccountSwitchPolicy.QqAccountEntry;
 import com.xiaoti.auto.account.AccountSwitchPolicy.ScreenDetection;
+import com.xiaoti.auto.account.BindUidResult;
+import com.xiaoti.auto.account.LoginPlatform;
+import com.xiaoti.auto.account.UidVerifyOutcome;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 
 /**
@@ -176,6 +182,56 @@ public class AccountSwitchPolicyTest {
         check("logout confirm dialog prioritized over settings page",
             confirmDet.getScreen() == AccountScreen.LOGOUT_CONFIRM
                 && confirmDet.target(AccountSwitchPolicy.KEY_CONFIRM) != null);
+
+        // ── 9. 多号档案合并、CN UID 冲突拦截、核对与脱敏 ──
+        AccountProfilePolicy M = AccountProfilePolicy.INSTANCE;
+        AccountProfile oldAcc = new AccountProfile(
+            "qq_100010001", LoginPlatform.QQ, "100010001", "大号备注",
+            "11112222333344445555", true, 0, "[{\"id\":\"tech\"}]", 1000L, 5000L
+        );
+        List<AccountProfile> merged = M.mergeScannedAccounts(
+            Collections.singletonList(oldAcc),
+            entries,
+            new HashSet<>(Arrays.asList("100010001", "200020002"))
+        );
+        check("mergeScannedAccounts preserves existing uid/stations/nickname and adds selected new account",
+            merged.size() == 2
+                && "大号备注".equals(merged.get(0).getNickname())
+                && "11112222333344445555".equals(merged.get(0).getCnUid())
+                && "[{\"id\":\"tech\"}]".equals(merged.get(0).getStationsJson())
+                && "200020002".equals(merged.get(1).getQqNumber())
+                && "测试小号B".equals(merged.get(1).getNickname()));
+
+        BindUidResult conflictRes = M.bindCnUid(merged, "qq_200020002", "11112222333344445555");
+        check("bindCnUid blocks duplicate UID binding across different accounts",
+            conflictRes instanceof BindUidResult.Conflict);
+
+        BindUidResult okBind = M.bindCnUid(merged, "qq_200020002", "99998888777766665555");
+        check("bindCnUid binds fresh UID cleanly",
+            okBind instanceof BindUidResult.Bound
+                && "99998888777766665555".equals(((BindUidResult.Bound) okBind).getBoundAccount().getCnUid()));
+
+        AccountProfile unbound = merged.get(1);
+        check("verifyLoggedInUid handles first-bind, matched, mismatch and unreadable",
+            M.verifyLoggedInUid(unbound, "99998888777766665555") == UidVerifyOutcome.FIRST_BIND_NEEDED
+                && M.verifyLoggedInUid(oldAcc, "11112222333344445555") == UidVerifyOutcome.MATCHED
+                && M.verifyLoggedInUid(oldAcc, "99998888777766665555") == UidVerifyOutcome.MISMATCH
+                && M.verifyLoggedInUid(oldAcc, "") == UidVerifyOutcome.UNREADABLE);
+
+        AccountProfile disabledEarlier = new AccountProfile(
+            "qq_300030003", LoginPlatform.QQ, "300030003", "停用号",
+            "", false, 2, "", 0L, 2000L
+        );
+        AccountProfile enabledLater = new AccountProfile(
+            "qq_200020002", LoginPlatform.QQ, "200020002", "启用二号",
+            "", true, 1, "", 0L, 8000L
+        );
+        check("computeEarliestNextReadyMs ignores disabled accounts and picks earliest enabled",
+            M.computeEarliestNextReadyMs(Arrays.asList(oldAcc, enabledLater, disabledEarlier)) == 5000L);
+
+        check("masking hides middle digits of QQ and CN UID for safe logs",
+            "100****01".equals(M.maskQqForLog("100010001"))
+                && "1111****5555".equals(M.maskUidForLog("11112222333344445555")));
 
         System.out.println("\nALL " + passed + " ACCOUNT SWITCH POLICY TESTS PASSED.");
     }
