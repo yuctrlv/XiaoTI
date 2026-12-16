@@ -3,6 +3,7 @@ package com.xiaoti.auto.account
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import com.xiaoti.auto.account.AccountSwitchPolicy.AccountScreen
 import com.xiaoti.auto.account.AccountSwitchPolicy.NormPoint
 import com.xiaoti.auto.account.AccountSwitchPolicy.QqAccountEntry
@@ -136,6 +137,7 @@ object AccountRecorder {
                     }
 
                     val det = report.detection
+                    Log.i("XiaoTi-AccRec", "screen=${det.screen} checked=${report.agreementChecked} qqCount=${report.qqAccounts.size} targets=${det.targets.keys}")
                     _state.value = _state.value.copy(
                         lastScreen = det.screen,
                         detectedCnUid = report.cnUid ?: _state.value.detectedCnUid,

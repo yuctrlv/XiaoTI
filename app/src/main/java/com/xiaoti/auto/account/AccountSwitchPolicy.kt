@@ -112,12 +112,40 @@ object AccountSwitchPolicy {
     const val CHECKBOX_WHITE_RATIO_THRESHOLD = 0.045f
 
     private val WHITESPACE_RE = Regex("\\s+")
+    private val EDGE_NOISE_RE = Regex("^[^\\u4e00-\\u9fffa-zA-Z0-9]+|[^\\u4e00-\\u9fffa-zA-Z0-9]+$")
     private val QQ_DIGITS_RE = Regex("\\d{5,12}")
-    private val CN_UID_RE = Regex("(?:CN\\s*)?UID[:：\\s]*([0-9]{8,28})(?:_[0-9]+)?", RegexOption.IGNORE_CASE)
+    private val CN_UID_RE = Regex("(?:CN\\s*)?UID[:：\\s]*([0-9]{8,28})(?:[._\\-\\s][0-9]+)?", RegexOption.IGNORE_CASE)
 
-    /** 规范化文本：去空白、统一小写，便于模糊包含判断 */
-    internal fun normalize(raw: String): String =
-        WHITESPACE_RE.replace(raw, "").lowercase()
+    /** 规范化文本：去空白、剥离按钮边框噪声符号、统一常见繁简字与小写 */
+    internal fun normalize(raw: String): String {
+        val noSpace = WHITESPACE_RE.replace(raw, "")
+        val stripped = EDGE_NOISE_RE.replace(noSpace, "")
+        return buildString(stripped.length) {
+            for (ch in stripped) {
+                append(
+                    when (ch) {
+                        '換' -> '换'
+                        '帳' -> '账'
+                        '號' -> '号'
+                        '認' -> '认'
+                        '選' -> '选'
+                        '擇' -> '择'
+                        '錄' -> '录'
+                        '登' -> '登'
+                        '退' -> '退'
+                        '確' -> '确'
+                        '刪' -> '删'
+                        '頭' -> '头'
+                        '暱' -> '昵'
+                        '稱' -> '称'
+                        '戲' -> '戏'
+                        '訊' -> '讯'
+                        else -> ch.lowercaseChar()
+                    },
+                )
+            }
+        }
+    }
 
     /**
      * 按优先级判定当前画面属于哪一个切号阶段，并提取该画面下所有可点击目标的归一化坐标。
@@ -186,11 +214,31 @@ object AccountSwitchPolicy {
             )
         }
 
-        // 5. 游戏登录页（微信登录 + QQ登录；注意排除 QQ 授权浮窗遮挡的情况，因为上面 2/3/4 已优先拦截）
-        val qqLoginBox = findFirst(boxes) { it.contains("qq登录") || it.contains("qq登陆") }
+        // 5. 游戏登录页（微信登录 + QQ登录；注意 ML Kit 常把「QQ登录」误识为「日登录」「0日登录」「00登录」）
         val wechatLoginBox = findFirst(boxes) { it.contains("微信登录") || it.contains("微信登陆") }
-        if (qqLoginBox != null && (wechatLoginBox != null || hasAnyText(boxes, "已详细阅读", "服务协议", "隐私保护"))) {
-            val targets = linkedMapOf(KEY_QQ_LOGIN to NormPoint(qqLoginBox.cx, qqLoginBox.cy))
+        val qqLoginBox = findFirst(boxes) { it.contains("qq登录") || it.contains("qq登陆") }
+            ?: if (wechatLoginBox != null) {
+                boxes.firstOrNull { b ->
+                    val n = normalize(b.text)
+                    b !== wechatLoginBox &&
+                        (n.endsWith("登录") || n.endsWith("登陆")) &&
+                        b.cx > wechatLoginBox.cx + 0.08f &&
+                        abs(b.cy - wechatLoginBox.cy) <= 0.06f
+                }
+            } else {
+                null
+            }
+        val hasAgreementHint = hasAnyText(boxes, "已详细阅读", "腾讯游戏许可", "服务协议", "隐私保护")
+        if ((qqLoginBox != null && (wechatLoginBox != null || hasAgreementHint)) ||
+            (wechatLoginBox != null && hasAgreementHint)
+        ) {
+            val qqPoint = if (qqLoginBox != null) {
+                NormPoint(qqLoginBox.cx, qqLoginBox.cy)
+            } else {
+                // 镜像兜底：微信登录与 QQ 登录关于屏幕中心左右对称
+                NormPoint((1f - wechatLoginBox!!.cx).coerceIn(0.52f, 0.72f), wechatLoginBox.cy)
+            }
+            val targets = linkedMapOf(KEY_QQ_LOGIN to qqPoint)
             if (wechatLoginBox != null) {
                 targets[KEY_WECHAT_LOGIN] = NormPoint(wechatLoginBox.cx, wechatLoginBox.cy)
             }
@@ -247,16 +295,28 @@ object AccountSwitchPolicy {
     fun computeAgreementCheckboxRect(boxes: List<OcrBox>): NormRect? {
         val line = boxes.firstOrNull {
             val t = normalize(it.text)
-            (t.contains("已详细阅读") || t.contains("我已阅读") || t.contains("腾讯游戏许可")) && it.cy >= 0.70f
+            (t.contains("已详细阅读") || t.contains("我已阅读") || t.contains("腾讯游戏许可") ||
+                t.contains("服务协议") || t.contains("隐私保护指引")) && it.cy >= 0.70f
         } ?: return null
 
         val h = line.height.coerceIn(0.016f, 0.055f)
-        // 横屏下宽高比约 2.2:1，归一化宽约为高的 0.45 倍；复选框本身是正方形，边长约 h * 1.4
+        // 横屏下宽高比约 2.2:1，归一化宽约为高的 0.45 倍；复选框本身是正方形，边长约 h * 1.45
         val boxH = (h * 1.45f).coerceIn(0.024f, 0.065f)
         val boxW = (boxH * 0.48f).coerceIn(0.012f, 0.036f)
         val gap = boxW * 0.40f
-        val right = (line.left - gap).coerceIn(0.02f, 0.95f)
-        val left = (right - boxW).coerceIn(0.01f, right - 0.008f)
+        // 真机 ML Kit 经常把左侧复选框边框/勾吞进协议行最左端（识别为「<我已...」「く我已...」「|我已...」）。
+        // 若首字符非汉字，说明 line.left 已贴在复选框左沿；否则复选框在 line.left 左侧。
+        val firstCh = line.text.trimStart().firstOrNull()
+        val boxSwallowedIntoLine = firstCh != null && firstCh !in '\u4e00'..'\u9fff'
+        val left: Float
+        val right: Float
+        if (boxSwallowedIntoLine) {
+            left = line.left.coerceIn(0.01f, 0.94f)
+            right = (left + boxW).coerceIn(left + 0.008f, 0.98f)
+        } else {
+            right = (line.left - gap).coerceIn(0.02f, 0.95f)
+            left = (right - boxW).coerceIn(0.01f, right - 0.008f)
+        }
         val top = (line.cy - boxH * 0.5f).coerceIn(0.01f, 0.96f)
         val bottom = (line.cy + boxH * 0.5f).coerceIn(top + 0.01f, 0.99f)
         return NormRect(left, top, right, bottom)
@@ -425,8 +485,8 @@ object AccountSwitchPolicy {
                 return m.groupValues[1]
             }
         }
-        // 兜底：若 `CN UID:` 标签被截断，仅识别出 `数字_12位时间戳` 格式，也能稳健提取前半段
-        val fallbackRe = Regex("([0-9]{12,28})_20[0-9]{10}")
+        // 兜底：若 `CN UID:` 标签被截断，仅识别出 `数字_12位时间戳` 或 `数字.12位时间戳` 格式，也能稳健提取前半段
+        val fallbackRe = Regex("([0-9]{12,28})[._\\-]20[0-9]{10}")
         for (raw in lines) {
             val m = fallbackRe.find(raw.replace(" ", ""))
             if (m != null) return m.groupValues[1]

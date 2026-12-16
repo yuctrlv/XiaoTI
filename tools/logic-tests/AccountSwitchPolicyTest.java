@@ -71,6 +71,18 @@ public class AccountSwitchPolicyTest {
                 && authDet.target(AccountSwitchPolicy.KEY_AGREE) != null
                 && authDet.target(AccountSwitchPolicy.KEY_SWITCH_ACCOUNT) != null);
 
+        // 真机 ML Kit 噪声：按钮左侧带边框竖线「|同意」+ 繁体「切換账号」
+        List<OcrBox> noisyAuth = Arrays.asList(
+            box("三角洲行动申请使用", 0.41f, 0.41f, 0.52f, 0.44f),
+            box("|同意", 0.48f, 0.69f, 0.52f, 0.73f),
+            box("切換账号", 0.48f, 0.75f, 0.52f, 0.78f)
+        );
+        ScreenDetection noisyAuthDet = P.classifyScreen(noisyAuth);
+        check("noisy ML Kit OCR ('|同意' & '切換账号') still classifies QQ auth confirm",
+            noisyAuthDet.getScreen() == AccountScreen.QQ_AUTH_CONFIRM
+                && noisyAuthDet.target(AccountSwitchPolicy.KEY_AGREE) != null
+                && noisyAuthDet.target(AccountSwitchPolicy.KEY_SWITCH_ACCOUNT) != null);
+
         // ── 3. QQ 账号选择列表页（覆盖在授权页下半部） ──
         List<OcrBox> pickerFloating = Arrays.asList(
             box("三角洲行动 申请使用", 0.41f, 0.41f, 0.52f, 0.44f),
@@ -160,6 +172,23 @@ public class AccountSwitchPolicyTest {
         check("CN UID fallback works without CN prefix",
             "123456789012345678901".equals(
                 P.parseCnUid(Collections.singletonList("123456789012345678901_202612161442"))));
+        check("CN UID strips dot-separated timestamp from ML Kit OCR",
+            "123456789012345678901".equals(
+                P.parseCnUid(Collections.singletonList("CN UID:123456789012345678901.202612161431"))));
+
+        // 真机实测 OCR 噪声：「QQ登录」被 ML Kit 认成「0日登录」，复选框被吞成前缀「<我已详细阅读...」
+        List<OcrBox> noisyLogin = Arrays.asList(
+            box("微信登录", 0.35f, 0.75f, 0.49f, 0.82f),
+            box("0日登录", 0.51f, 0.75f, 0.65f, 0.82f),
+            box("<我己洋细阅读井同意腾讯游戏许可及服务协议", 0.301f, 0.84f, 0.70f, 0.87f)
+        );
+        ScreenDetection noisyLoginDet = P.classifyScreen(noisyLogin);
+        NormRect swallowedCb = P.computeAgreementCheckboxRect(noisyLogin);
+        check("noisy ML Kit OCR ('0日登录' & '<我...') locates swallowed checkbox inside line.left",
+            noisyLoginDet.getScreen() == AccountScreen.LOGIN_PAGE
+                && noisyLoginDet.target(AccountSwitchPolicy.KEY_QQ_LOGIN) != null
+                && swallowedCb != null
+                && swallowedCb.getLeft() >= 0.30f && swallowedCb.getRight() <= 0.33f);
 
         // ── 8. 设置页 & 退出登录二次确认弹窗 ──
         List<OcrBox> settingsBoxes = Arrays.asList(
