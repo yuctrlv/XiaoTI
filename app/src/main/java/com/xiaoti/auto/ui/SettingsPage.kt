@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xiaoti.auto.R
+import com.xiaoti.auto.account.AccountStore
 import com.xiaoti.auto.automation.AutomationRunner
 import com.xiaoti.auto.automation.HarvestScheduler
 import com.xiaoti.auto.rules.AppProfile
@@ -80,6 +83,7 @@ import top.yukonga.miuix.kmp.basic.Text
 
 private enum class SPage(val title: String) {
     ROOT("设置"),
+    ACCOUNTS("多号轮换与录制"),
     RUN("运行参数"),
     SCREEN("副屏尺寸与方向"),
     PERM("权限与 Shizuku"),
@@ -175,6 +179,11 @@ fun SettingsPage(
                         },
                         onRestoreBuiltin = { confirmRestoreBuiltin = true },
                     )
+
+                    SPage.ACCOUNTS -> {
+                        LspTopBar(title = SPage.ACCOUNTS.title, navigationIcon = Icons.Filled.ArrowBack, onNavigationClick = { page = SPage.ROOT })
+                        MultiAccountSubPage()
+                    }
 
                     SPage.RUN -> {
                         LspTopBar(title = SPage.RUN.title, navigationIcon = Icons.Filled.ArrowBack, onNavigationClick = { page = SPage.ROOT })
@@ -414,7 +423,21 @@ private fun RootSettings(
 
     // ── 分组 2：运行与虚拟副屏 ──
     LspSectionHeader("运行与虚拟副屏")
+    val multiCfg by AccountStore.state.collectAsState()
     LspGroupCard {
+        LspPreferenceRow(
+            title = "多号轮换与录制（QQ）",
+            summary = if (multiCfg.enabled) {
+                "已开启 · ${multiCfg.enabledAccounts.size}/${multiCfg.accounts.size} 个账号参与轮换"
+            } else if (multiCfg.accounts.isNotEmpty()) {
+                "已录入 ${multiCfg.accounts.size} 个账号（未开启轮换）"
+            } else {
+                "一键扫描录制 QQ 号与大厅 CN UID，支持多号自动切号连收"
+            },
+            icon = Icons.Filled.AccountCircle,
+            onClick = { onGo(SPage.ACCOUNTS) },
+        )
+        LspDivider(indentStart = 64.dp)
         LspPreferenceRow(
             title = "运行参数",
             summary = "识别达标线 ${(settings.threshold * 100).toInt()}% · 重试 ${settings.maxRetry} 次 · " +

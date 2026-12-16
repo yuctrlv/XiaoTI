@@ -5,6 +5,10 @@ import android.graphics.BitmapFactory
 import android.util.Log
 import kotlin.math.abs
 import kotlin.random.Random
+import com.xiaoti.auto.account.AccountProfile
+import com.xiaoti.auto.account.AccountProfilePolicy
+import com.xiaoti.auto.account.AccountStore
+import com.xiaoti.auto.account.AccountSwitcher
 import com.xiaoti.auto.analyze.Analyzer
 import com.xiaoti.auto.automation.RunnerPolicy.PauseReason
 import com.xiaoti.auto.ocr.OcrEngine
@@ -420,35 +424,110 @@ object AutomationRunner {
         var taps = 0
         var round = 1
         val history = mutableListOf<String>()
+        val multiCfg = appContext?.let { AccountStore.reload(it) }
+        val multiAccounts: List<AccountProfile> = if (multiCfg != null && multiCfg.enabled && multiCfg.enabledAccounts.size >= 2) {
+            multiCfg.enabledAccounts
+        } else {
+            emptyList()
+        }
+        val multiMode = multiAccounts.isNotEmpty()
+        val savedBaseStations = if (multiMode) appContext?.let { AppSettings.load(it).dfmStations } else null
 
-        do {
-            if (!isActive) return
-            val profile = profileRef
-            val tasks = profile.enabledTasks.filter { it.stepCount > 0 }
-            if (tasks.isEmpty()) break
-
-            if (round > 1) {
-                appContext?.let { ProgressStore.clear(it, profile.packageName) }
-                _state.value = _state.value.copy(
-                    round = round,
-                    detail = "🔁 开始第 $round 轮自动执行…",
-                )
-                RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName, text = "🔁 开始第 $round 轮自动执行")
-                delay(700)
-            }
-
-            for ((i, task) in tasks.withIndex()) {
+        try {
+            do {
                 if (!isActive) return
-                taps += runTask(profile, task, i, tasks.size, history, round)
-                if (!isActive) return
-            }
+                val profile = profileRef
+                val tasks = profile.enabledTasks.filter { it.stepCount > 0 }
+                if (tasks.isEmpty()) break
 
-            if (loopForeverFlag && isActive && fatalStopDetail.isBlank()) {
-                round++
-            } else {
-                break
+                if (round > 1) {
+                    appContext?.let { ProgressStore.clear(it, profile.packageName) }
+                    _state.value = _state.value.copy(
+                        round = round,
+                        detail = "🔁 开始第 $round 轮自动执行…",
+                    )
+                    RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName, text = "🔁 开始第 $round 轮自动执行")
+                    delay(700)
+                }
+
+                if (multiMode) {
+                    val ctx = appContext!!
+                    var switchedOkCount = 0
+                    for ((accIdx, acc) in multiAccounts.withIndex()) {
+                        if (!isActive) return
+                        val prefix = "账号 ${accIdx + 1}/${multiAccounts.size}「${acc.displayName}」"
+                        val accStations = if (acc.stationsJson.isBlank()) {
+                            savedBaseStations ?: AppSettings.defaultDfmStations()
+                        } else {
+                            AccountStore.loadAccountStations(ctx, acc.id)
+                        }
+                        AppSettings.save(ctx, AppSettings.load(ctx).copy(dfmStations = accStations))
+
+                        val switchRes = AccountSwitcher.ensureLoggedIn(
+                            context = ctx,
+                            targetAccount = acc,
+                            isCancelled = { !isActive },
+                            onStatus = { msg ->
+                                _state.value = _state.value.copy(detail = "$prefix · $msg")
+                            },
+                        )
+                        when (switchRes) {
+                            is AccountSwitcher.SwitchResult.Success -> {
+                                taps += switchRes.taps
+                                switchedOkCount++
+                                ProgressStore.clear(ctx, profile.packageName)
+                                levelsSyncedThisRun = false
+                                fatalStopDetail = ""
+                                for ((i, task) in tasks.withIndex()) {
+                                    if (!isActive) return
+                                    taps += runTask(profile, task, i, tasks.size, history, round)
+                                    if (!isActive) return
+                                }
+                                val updatedStations = AppSettings.load(ctx).dfmStations
+                                AccountStore.saveAccountStations(ctx, acc.id, updatedStations)
+                                AccountStore.markAccountRunCompleted(ctx, acc.id)
+                                RunLog.record(
+                                    RunLog.Kind.TASK,
+                                    taskId = profile.packageName,
+                                    text = "✅ $prefix 本轮完成，已保存独立 4 台倒计时",
+                                )
+                            }
+
+                            is AccountSwitcher.SwitchResult.Failed -> {
+                                taps += switchRes.taps
+                                RunLog.record(
+                                    RunLog.Kind.SYS,
+                                    taskId = profile.packageName,
+                                    text = "⚠️ $prefix 切号失败（${switchRes.reason}），跳过继续下一账号",
+                                )
+                                _state.value = _state.value.copy(detail = "$prefix 切号失败，继续下一账号…")
+                            }
+                        }
+                    }
+                    if (switchedOkCount == 0 && fatalStopDetail.isBlank()) {
+                        fatalStopDetail = "多号轮换全部账号切号失败，请检查副屏 QQ 登录态与日志"
+                    }
+                } else {
+                    for ((i, task) in tasks.withIndex()) {
+                        if (!isActive) return
+                        taps += runTask(profile, task, i, tasks.size, history, round)
+                        if (!isActive) return
+                    }
+                }
+
+                if (loopForeverFlag && isActive && fatalStopDetail.isBlank()) {
+                    round++
+                } else {
+                    break
+                }
+            } while (isActive)
+        } finally {
+            if (multiMode && savedBaseStations != null) {
+                appContext?.let { ctx ->
+                    AppSettings.save(ctx, AppSettings.load(ctx).copy(dfmStations = savedBaseStations))
+                }
             }
-        } while (isActive)
+        }
 
         val doneMsg = if (fatalStopDetail.isNotBlank()) {
             fatalStopDetail
@@ -456,19 +535,32 @@ object AutomationRunner {
             // 全部任务与阶段正常跑完后统一清理断点进度，避免下次冷启动误停在最后一步
             appContext?.let { ProgressStore.clear(it, profileRef.packageName) }
             val minCd = synchronized(collectedCountdownsSec) { collectedCountdownsSec.minOrNull() }
-            if (minCd != null && minCd > 0L) {
+            val fromCdMs = if (minCd != null && minCd > 0L) System.currentTimeMillis() + (minCd + 120L) * 1000L else 0L
+            val fromMultiMs = if (multiMode) {
+                appContext?.let { AccountProfilePolicy.computeEarliestNextReadyMs(AccountStore.reload(it).accounts) } ?: 0L
+            } else 0L
+            val candidateNextMs = listOf(fromCdMs, fromMultiMs).filter { it > System.currentTimeMillis() }.minOrNull() ?: 0L
+            if (candidateNextMs > 0L) {
                 appContext?.let { ctx ->
                     val settings = AppSettings.load(ctx)
                     val nextAt = HarvestScheduler.applyQuietHoursIfNeeded(
-                        targetMs = System.currentTimeMillis() + (minCd + 120L) * 1000L,
+                        targetMs = candidateNextMs,
                         quietEnabled = settings.quietHoursEnabled,
                         quietStartHour = settings.quietStartHour,
                         quietEndHour = settings.quietEndHour,
                     )
-                    lastScheduledByCountdownMs = HarvestScheduler.scheduleAtExactMs(ctx, nextAt, source = "识别最短倒计时")
+                    lastScheduledByCountdownMs = HarvestScheduler.scheduleAtExactMs(
+                        ctx,
+                        nextAt,
+                        source = if (multiMode) "多号最早倒计时" else "识别最短倒计时",
+                    )
                 }
             }
-            if (round > 1) "共跑完 $round 轮，累计点击 $taps 次" else "全部跑完了，点过 $taps 次"
+            when {
+                multiMode -> "多号轮换完成（${multiAccounts.size} 个账号），累计点击 $taps 次"
+                round > 1 -> "共跑完 $round 轮，累计点击 $taps 次"
+                else -> "全部跑完了，点过 $taps 次"
+            }
         }
         _state.value = _state.value.copy(
             running = false,

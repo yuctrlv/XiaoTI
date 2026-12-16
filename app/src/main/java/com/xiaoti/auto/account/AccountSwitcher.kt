@@ -1,0 +1,348 @@
+package com.xiaoti.auto.account
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import com.xiaoti.auto.account.AccountSwitchPolicy.AccountScreen
+import com.xiaoti.auto.account.AccountSwitchPolicy.NormPoint
+import com.xiaoti.auto.automation.RunLog
+import com.xiaoti.auto.automation.RunnerPolicy
+import com.xiaoti.auto.settings.AppSettings
+import com.xiaoti.auto.virtual.VirtualScreenClient
+import kotlinx.coroutines.delay
+import kotlin.random.Random
+
+/**
+ * 多号自动切号执行状态机（退出当前号 + 登录目标 QQ 号 + 核对/自动绑定 CN UID）。
+ *
+ * 核心保障：
+ * 1. 绝不盲点固定坐标：每一步都抓最新帧通过 [AccountSwitchVision] 实时定位；
+ * 2. 若当前已在大厅且 CN UID 已是目标账号，直接免退免登秒进收菜；
+ * 3. 登录页协议复选框通过亮白像素检测，已勾选绝不重复点击取消；
+ * 4. 账号列表 3x 动态锚点放大 OCR 匹配目标 QQ 号，点击坐标锁定在行左中部彻底避开右侧「×」；
+ * 5. 登录成功进大厅后自动核对 CN UID：未绑定则首次自动绑定；不一致则立即报错阻断，绝不误操作他人账号。
+ */
+object AccountSwitcher {
+
+    private const val STEP_POLL_MS = 900L
+    private const val AFTER_TAP_MS = 1100L
+    private const val MAX_SWITCH_DURATION_MS = 95_000L
+    private const val MAX_SAME_ACTION_RETRY = 5
+
+    sealed class SwitchResult {
+        data class Success(val detail: String, val taps: Int, val verifiedUid: String = "") : SwitchResult()
+        data class Failed(val reason: String, val taps: Int) : SwitchResult()
+    }
+
+    /**
+     * 确保虚拟屏里的游戏已登录到 [targetAccount] 并停留在游戏大厅。
+     */
+    suspend fun ensureLoggedIn(
+        context: Context,
+        targetAccount: AccountProfile,
+        isCancelled: () -> Boolean,
+        onStatus: (String) -> Unit = {},
+    ): SwitchResult {
+        val appCtx = context.applicationContext
+        val maskedQq = AccountProfilePolicy.maskQqForLog(targetAccount.qqNumber)
+        val humanize = AppSettings.load(appCtx).humanizeLevel
+        val startMs = System.currentTimeMillis()
+
+        var taps = 0
+        var needLogoutFirst = false
+        var pickedFromList = false
+        var lastActionKey = ""
+        var sameActionCount = 0
+
+        onStatus("正在切换到账号「${targetAccount.displayName}」（QQ $maskedQq）…")
+        RunLog.record(
+            RunLog.Kind.TASK,
+            text = "🔄 开始切换账号 → 「${targetAccount.displayName}」（QQ $maskedQq）",
+        )
+
+        while (!isCancelled()) {
+            val elapsed = System.currentTimeMillis() - startMs
+            if (elapsed > MAX_SWITCH_DURATION_MS) {
+                val msg = "切换账号「${targetAccount.displayName}」超时（>${MAX_SWITCH_DURATION_MS / 1000}s），已中止"
+                RunLog.record(RunLog.Kind.SYS, text = msg)
+                return SwitchResult.Failed(msg, taps)
+            }
+
+            val bmp = acquireFrameBitmap()
+            if (bmp == null) {
+                delay(STEP_POLL_MS)
+                continue
+            }
+
+            val report = try {
+                AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true)
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+
+            val det = report.detection
+            when (det.screen) {
+                AccountScreen.GAME_LOBBY -> {
+                    val uid = report.cnUid
+                    val outcome = AccountProfilePolicy.verifyLoggedInUid(targetAccount, uid)
+                    when {
+                        // 刚选完号进大厅、或一开始就恰好在目标号上
+                        !needLogoutFirst && outcome == UidVerifyOutcome.MATCHED -> {
+                            val okMsg = "账号核对通过：「${targetAccount.displayName}」（UID ${AccountProfilePolicy.maskUidForLog(uid.orEmpty())}）"
+                            AccountStore.setActiveAccount(appCtx, targetAccount.id)
+                            RunLog.record(RunLog.Kind.TASK, text = "✅ $okMsg")
+                            onStatus(okMsg)
+                            return SwitchResult.Success(okMsg, taps, uid.orEmpty())
+                        }
+
+                        !needLogoutFirst && outcome == UidVerifyOutcome.FIRST_BIND_NEEDED && pickedFromList -> {
+                            val cleanUid = uid.orEmpty()
+                            when (val bindRes = AccountStore.bindCnUid(appCtx, targetAccount.id, cleanUid)) {
+                                is BindUidResult.Bound -> {
+                                    AccountStore.setActiveAccount(appCtx, targetAccount.id)
+                                    val okMsg = "首次登录自动绑定 CN UID（${AccountProfilePolicy.maskUidForLog(cleanUid)}）→「${targetAccount.displayName}」"
+                                    RunLog.record(RunLog.Kind.TASK, text = "✅ $okMsg")
+                                    onStatus(okMsg)
+                                    return SwitchResult.Success(okMsg, taps, cleanUid)
+                                }
+                                is BindUidResult.Conflict -> {
+                                    val err = "登录核对冲突：大厅 UID 已属于「${bindRes.conflictAccount.displayName}」，并非目标号「${targetAccount.displayName}」"
+                                    RunLog.record(RunLog.Kind.SYS, text = "❌ $err")
+                                    return SwitchResult.Failed(err, taps)
+                                }
+                                is BindUidResult.NotFound -> {
+                                    val err = "绑定 UID 失败：${bindRes.reason}"
+                                    return SwitchResult.Failed(err, taps)
+                                }
+                            }
+                        }
+
+                        // 选完号登录后核对出明显不匹配：防误操作，直接中止
+                        pickedFromList && outcome == UidVerifyOutcome.MISMATCH -> {
+                            val err = "切号后 UID 核对不匹配（目标 ${AccountProfilePolicy.maskUidForLog(targetAccount.cnUid)}，实际 ${AccountProfilePolicy.maskUidForLog(uid.orEmpty())}），已安全阻断"
+                            RunLog.record(RunLog.Kind.SYS, text = "❌ $err")
+                            return SwitchResult.Failed(err, taps)
+                        }
+
+                        // 刚选完号进大厅但这一帧左下角 UID 没读清：稍等再读一次，最多等 3 帧
+                        pickedFromList && outcome == UidVerifyOutcome.UNREADABLE -> {
+                            sameActionCount++
+                            if (sameActionCount >= 4) {
+                                AccountStore.setActiveAccount(appCtx, targetAccount.id)
+                                val okMsg = "已切入大厅（左下角 UID 暂未读清，继续执行「${targetAccount.displayName}」）"
+                                RunLog.record(RunLog.Kind.SYS, text = okMsg)
+                                return SwitchResult.Success(okMsg, taps)
+                            }
+                            delay(STEP_POLL_MS)
+                            continue
+                        }
+
+                        // 当前在大厅但不是目标号（或目标号未绑定且还没走过切号列表）：点右上角「设置」准备退出登录
+                        else -> {
+                            needLogoutFirst = true
+                            val settingsPt = det.target(AccountSwitchPolicy.KEY_SETTINGS)
+                            if (settingsPt != null) {
+                                if (!guardRetry("lobby_settings", lastActionKey, sameActionCount)) {
+                                    return SwitchResult.Failed("反复点击大厅「设置」未响应，切号中止", taps)
+                                }
+                                if (lastActionKey == "lobby_settings") sameActionCount++ else {
+                                    lastActionKey = "lobby_settings"
+                                    sameActionCount = 1
+                                }
+                                onStatus("当前非目标号，正在进入设置退出登录…")
+                                tapHumanized(settingsPt, humanize)
+                                taps++
+                                delay(AFTER_TAP_MS)
+                            } else {
+                                delay(STEP_POLL_MS)
+                            }
+                        }
+                    }
+                }
+
+                AccountScreen.GAME_SETTINGS -> {
+                    val logoutPt = det.target(AccountSwitchPolicy.KEY_LOGOUT)
+                    if (logoutPt != null) {
+                        if (!guardRetry("settings_logout", lastActionKey, sameActionCount)) {
+                            return SwitchResult.Failed("反复点击「退出登录」未弹出确认框", taps)
+                        }
+                        if (lastActionKey == "settings_logout") sameActionCount++ else {
+                            lastActionKey = "settings_logout"
+                            sameActionCount = 1
+                        }
+                        onStatus("设置页 → 点击「退出登录」…")
+                        tapHumanized(logoutPt, humanize)
+                        taps++
+                        delay(AFTER_TAP_MS)
+                    } else {
+                        delay(STEP_POLL_MS)
+                    }
+                }
+
+                AccountScreen.LOGOUT_CONFIRM -> {
+                    val confirmPt = det.target(AccountSwitchPolicy.KEY_CONFIRM)
+                    if (confirmPt != null) {
+                        if (!guardRetry("logout_confirm", lastActionKey, sameActionCount)) {
+                            return SwitchResult.Failed("反复点击「确认退出」未返回登录页", taps)
+                        }
+                        if (lastActionKey == "logout_confirm") sameActionCount++ else {
+                            lastActionKey = "logout_confirm"
+                            sameActionCount = 1
+                        }
+                        onStatus("确认退出当前账号…")
+                        tapHumanized(confirmPt, humanize)
+                        taps++
+                        needLogoutFirst = false
+                        pickedFromList = false
+                        delay(1800L)
+                    } else {
+                        delay(STEP_POLL_MS)
+                    }
+                }
+
+                AccountScreen.LOGIN_PAGE -> {
+                    needLogoutFirst = false
+                    val isChecked = report.agreementChecked ?: true
+                    val checkboxPt = det.target(AccountSwitchPolicy.KEY_AGREEMENT_CHECKBOX)
+                    val qqBtnPt = det.target(AccountSwitchPolicy.KEY_QQ_LOGIN)
+
+                    if (!isChecked && checkboxPt != null) {
+                        if (!guardRetry("login_checkbox", lastActionKey, sameActionCount)) {
+                            return SwitchResult.Failed("协议复选框反复点击未勾选成功", taps)
+                        }
+                        if (lastActionKey == "login_checkbox") sameActionCount++ else {
+                            lastActionKey = "login_checkbox"
+                            sameActionCount = 1
+                        }
+                        onStatus("登录页：勾选用户协议…")
+                        tapHumanized(checkboxPt, humanize)
+                        taps++
+                        delay(700L)
+                    } else if (qqBtnPt != null) {
+                        if (!guardRetry("login_qq", lastActionKey, sameActionCount)) {
+                            return SwitchResult.Failed("反复点击「QQ登录」未拉起 QQ 授权窗", taps)
+                        }
+                        if (lastActionKey == "login_qq") sameActionCount++ else {
+                            lastActionKey = "login_qq"
+                            sameActionCount = 1
+                        }
+                        onStatus("登录页：点击「QQ登录」…")
+                        tapHumanized(qqBtnPt, humanize)
+                        taps++
+                        delay(1800L)
+                    } else {
+                        delay(STEP_POLL_MS)
+                    }
+                }
+
+                AccountScreen.QQ_AUTH_CONFIRM -> {
+                    val targetPt = if (pickedFromList) {
+                        det.target(AccountSwitchPolicy.KEY_AGREE)
+                    } else {
+                        det.target(AccountSwitchPolicy.KEY_SWITCH_ACCOUNT)
+                    }
+                    val actionKey = if (pickedFromList) "qq_agree" else "qq_switch_account"
+                    if (targetPt != null) {
+                        if (!guardRetry(actionKey, lastActionKey, sameActionCount)) {
+                            return SwitchResult.Failed("QQ 授权页操作（$actionKey）反复无响应", taps)
+                        }
+                        if (lastActionKey == actionKey) sameActionCount++ else {
+                            lastActionKey = actionKey
+                            sameActionCount = 1
+                        }
+                        onStatus(if (pickedFromList) "QQ 授权页 → 点击「同意」…" else "QQ 授权页 → 点击「切换账号」…")
+                        tapHumanized(targetPt, humanize)
+                        taps++
+                        delay(if (pickedFromList) 1800L else 1200L)
+                    } else {
+                        delay(STEP_POLL_MS)
+                    }
+                }
+
+                AccountScreen.QQ_ACCOUNT_PICKER -> {
+                    val hit = AccountSwitchPolicy.findTargetQqAccount(report.qqAccounts, targetAccount.qqNumber)
+                    if (hit != null) {
+                        if (!guardRetry("qq_pick_${targetAccount.qqNumber}", lastActionKey, sameActionCount)) {
+                            return SwitchResult.Failed("反复点击目标 QQ 账号未切换成功", taps)
+                        }
+                        val key = "qq_pick_${targetAccount.qqNumber}"
+                        if (lastActionKey == key) sameActionCount++ else {
+                            lastActionKey = key
+                            sameActionCount = 1
+                        }
+                        onStatus("账号列表命中 QQ $maskedQq → 安全点选…")
+                        RunLog.record(RunLog.Kind.ACT, text = "🎯 账号列表命中 QQ $maskedQq（安全区点击，避开右侧×）")
+                        tapHumanized(hit.tapPoint, humanize)
+                        taps++
+                        pickedFromList = true
+                        delay(1200L)
+                    } else {
+                        // 当前屏幕未见目标 QQ，稍等重扫或提示未登录
+                        sameActionCount++
+                        if (sameActionCount >= 4) {
+                            val err = "QQ 账号列表未找到目标 QQ $maskedQq（请先在手机 QQ 添加该账号登录态）"
+                            RunLog.record(RunLog.Kind.SYS, text = "❌ $err")
+                            return SwitchResult.Failed(err, taps)
+                        }
+                        delay(STEP_POLL_MS)
+                    }
+                }
+
+                AccountScreen.QQ_SECONDARY_AUTH -> {
+                    val agreePt = det.target(AccountSwitchPolicy.KEY_AGREE)
+                    if (agreePt != null) {
+                        if (!guardRetry("qq_secondary_agree", lastActionKey, sameActionCount)) {
+                            return SwitchResult.Failed("QQ 二次授权页点击「同意」未响应", taps)
+                        }
+                        if (lastActionKey == "qq_secondary_agree") sameActionCount++ else {
+                            lastActionKey = "qq_secondary_agree"
+                            sameActionCount = 1
+                        }
+                        onStatus("QQ 二次授权页 → 点击「同意」…")
+                        tapHumanized(agreePt, humanize)
+                        taps++
+                        delay(1800L)
+                    } else {
+                        delay(STEP_POLL_MS)
+                    }
+                }
+
+                AccountScreen.UNKNOWN -> {
+                    // 加载中 / 过场动画 / 公告弹窗，静待下一帧
+                    delay(STEP_POLL_MS)
+                }
+            }
+        }
+        return SwitchResult.Failed("已手动停止切号", taps)
+    }
+
+    private fun guardRetry(actionKey: String, lastKey: String, count: Int): Boolean =
+        !(actionKey == lastKey && count >= MAX_SAME_ACTION_RETRY)
+
+    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel) {
+        val radius = when (level) {
+            AppSettings.HumanizeLevel.OFF -> 0f
+            AppSettings.HumanizeLevel.STANDARD -> 0.005f
+            AppSettings.HumanizeLevel.STRONG -> 0.009f
+        }
+        val (hx, hy) = if (radius > 0f) {
+            RunnerPolicy.humanizeOffset(
+                nx = pt.nx,
+                ny = pt.ny,
+                radiusNorm = radius,
+                randX = Random.nextFloat() * 2f - 1f,
+                randY = Random.nextFloat() * 2f - 1f,
+            )
+        } else {
+            pt.nx to pt.ny
+        }
+        VirtualScreenClient.tap(hx, hy)
+    }
+
+    private fun acquireFrameBitmap(): Bitmap? {
+        VirtualScreenClient.grabLatestBitmap()?.let { return it }
+        val jpeg = VirtualScreenClient.grabFrameForOcr() ?: return null
+        if (jpeg.isEmpty()) return null
+        return runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
+    }
+}

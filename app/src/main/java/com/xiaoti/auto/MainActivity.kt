@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.zIndex
+import com.xiaoti.auto.account.AccountStore
 import com.xiaoti.auto.analyze.Analyzer
 import com.xiaoti.auto.automation.AutomationRunner
 import com.xiaoti.auto.automation.HarvestScheduler
@@ -95,6 +96,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         ShizukuGate.init()
+        AccountStore.init(applicationContext)
         VirtualScreenClient.init(applicationContext)
         Thread({ TemplateMatcher.init(applicationContext) }, "opencv-init").start()
 
