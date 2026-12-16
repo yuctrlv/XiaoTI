@@ -4,8 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.xiaoti.auto.account.AccountSwitchPolicy.AccountScreen
+import com.xiaoti.auto.account.AccountSwitchPolicy.NormPoint
 import com.xiaoti.auto.account.AccountSwitchPolicy.QqAccountEntry
 import com.xiaoti.auto.automation.RunLog
+import com.xiaoti.auto.automation.RunnerPolicy
+import com.xiaoti.auto.rules.RunTargetStore
+import com.xiaoti.auto.settings.AppSettings
+import com.xiaoti.auto.shizuku.ShizukuGate
+import com.xiaoti.auto.virtual.VirtualDisplayConfig
 import com.xiaoti.auto.virtual.VirtualScreenClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,36 +23,34 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlin.random.Random
 
 /**
- * 多号「一键扫描 / 边操作边录制」控制器。
+ * 一键全自动识别全部 QQ 账号控制器（全程用户只需点 1 下，无需手动进副屏操作）：
  *
- * 两种录制用法（均零手动抄写 10 位 QQ 号或 21 位 CN UID）：
- * 1. **单次按需扫描**：
- *    - [scanQqAccountsOnce]：用户在副屏打开「选择要登录的账号」页后点一下，扫出全部 QQ 号供打勾导入；
- *    - [scanAndBindCnUidOnce]：进入游戏大厅/设置页后点一下，自动 3x 放大读出左下角稳定 CN UID 并绑定到指定账号。
- * 2. **持续静默伴随录制（[startWatchRecording] / [stopWatchRecording]）**：
- *    - 用户点「开始录制」后，只需要自己在副屏里正常操作切一次号；
- *    - 控制器每 1.2s 静默识别一帧：路过 QQ 账号列表自动收齐全部 QQ 号，进入大厅自动抓出 CN UID 提示一键绑定。
+ * 自动执行链：
+ * 1. 自动检查并连接 Shizuku 服务 → 若副屏未开则自动建副屏并启动《三角洲行动》；
+ * 2. 自动识别当前画面并自主导航至 QQ「选择要登录的账号」页：
+ *    - 大厅 → 自动点右上角「设置」→「退出登录」→「确认」；
+ *    - 登录页 → 检测协议复选框（未勾才点，已勾跳过）→ 点「QQ登录」；
+ *    - QQ 授权首页 → 点「切换账号」；
+ * 3. 抵达「选择要登录的账号」页后，动态锚点 3x 放大 OCR 扫出全部 QQ 号和昵称，
+ *    自动合并导入 [AccountStore]（老号保留 UID 与独立 4 台配置），完成后自动停下汇报结果！
  */
 object AccountRecorder {
 
-    private const val WATCH_INTERVAL_MS = 1200L
+    private const val DEFAULT_GAME_PKG = "com.tencent.tmgp.dfm"
+    private const val POLL_MS = 950L
+    private const val AFTER_TAP_MS = 1200L
+    private const val MAX_DURATION_MS = 95_000L
+    private const val MAX_SAME_RETRY = 5
 
     data class RecordState(
-        /** 是否正在持续伴随录制中 */
-        val watching: Boolean = false,
-        /** 是否正在执行单次扫描 */
-        val scanning: Boolean = false,
-        /** 最近识别到的界面类型 */
+        val running: Boolean = false,
         val lastScreen: AccountScreen = AccountScreen.UNKNOWN,
-        /** 本次录制累计扫到的 QQ 账号候选列表（按 QQ 号去重） */
         val discoveredAccounts: List<QqAccountEntry> = emptyList(),
-        /** 最近一次在大厅/设置页扫到的稳定 CN UID */
         val detectedCnUid: String = "",
-        /** 面向用户的中文状态与引导文案 */
-        val statusMessage: String = "未开始录制",
+        val statusMessage: String = "点击下方按钮，小替会自动在虚拟屏里打开 QQ 账号列表并一键导入全部账号",
         val lastUpdatedAtMs: Long = 0L,
     )
 
@@ -54,233 +58,278 @@ object AccountRecorder {
     val state: StateFlow<RecordState> = _state.asStateFlow()
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-    private var watchJob: Job? = null
+    private var scanJob: Job? = null
 
-    /** 清空本次录制暂存的候选结果 */
-    fun resetDiscovered() {
-        _state.value = _state.value.copy(
-            discoveredAccounts = emptyList(),
-            detectedCnUid = "",
-            lastScreen = AccountScreen.UNKNOWN,
-            statusMessage = "已清空本次录制缓存",
-            lastUpdatedAtMs = System.currentTimeMillis(),
-        )
-    }
+    fun isRunning(): Boolean = scanJob?.isActive == true
 
     /**
-     * 单次扫描当前副屏上的 QQ 账号列表（用于「一键扫描 QQ 号」按钮）。
+     * 一键全自动导航到 QQ 账号选择页并扫描导入全部 QQ 账号。
      */
-    suspend fun scanQqAccountsOnce(): List<QqAccountEntry> = withContext(Dispatchers.Default) {
-        _state.value = _state.value.copy(scanning = true, statusMessage = "正在识别副屏画面...")
-        val bmp = acquireFrameBitmap()
-        if (bmp == null) {
-            _state.value = _state.value.copy(
-                scanning = false,
-                statusMessage = "未获取到副屏画面，请先启动虚拟屏并打开游戏",
-                lastUpdatedAtMs = System.currentTimeMillis(),
-            )
-            return@withContext emptyList()
-        }
-        try {
-            val report = AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = false)
-            val screen = report.detection.screen
-            if (screen == AccountScreen.QQ_ACCOUNT_PICKER) {
-                val merged = mergeDiscovered(_state.value.discoveredAccounts, report.qqAccounts)
-                val msg = if (report.qqAccounts.isNotEmpty()) {
-                    "已扫到 ${report.qqAccounts.size} 个 QQ 账号，请勾选需要轮换的账号导入"
-                } else {
-                    "已在账号列表页，但暂未识别到清晰 QQ 号，请稍候重试"
-                }
-                _state.value = _state.value.copy(
-                    scanning = false,
-                    lastScreen = screen,
-                    discoveredAccounts = merged,
-                    statusMessage = msg,
-                    lastUpdatedAtMs = System.currentTimeMillis(),
-                )
-                if (report.qqAccounts.isNotEmpty()) {
-                    RunLog.record(
-                        RunLog.Kind.SYS,
-                        text = "录制扫描到 ${report.qqAccounts.size} 个 QQ 账号：" +
-                            report.qqAccounts.joinToString("、") { AccountProfilePolicy.maskQqForLog(it.qqNumber) },
-                    )
-                }
-                return@withContext merged
-            } else {
-                val hint = when (screen) {
-                    AccountScreen.LOGIN_PAGE -> "当前在游戏登录页，请先点「QQ登录」→「切换账号」进入账号列表后再扫描"
-                    AccountScreen.QQ_AUTH_CONFIRM -> "当前在 QQ 授权页，请先点下方「切换账号」打开账号列表后再扫描"
-                    AccountScreen.GAME_LOBBY -> "当前已在游戏大厅，请先去设置退出登录再打开 QQ 账号列表（或直接点「识别 CN UID」）"
-                    AccountScreen.GAME_SETTINGS -> "当前在游戏设置页，请点右下角「退出登录」后重新打开 QQ 账号列表"
-                    else -> "当前未处于 QQ「选择要登录的账号」页，请先在副屏打开账号列表"
-                }
-                _state.value = _state.value.copy(
-                    scanning = false,
-                    lastScreen = screen,
-                    statusMessage = hint,
-                    lastUpdatedAtMs = System.currentTimeMillis(),
-                )
-                return@withContext emptyList()
-            }
-        } finally {
-            if (!bmp.isRecycled) bmp.recycle()
-        }
-    }
-
-    /**
-     * 单次扫描当前副屏左下角稳定 `CN UID`；若传入了 [targetAccountId] 则自动校验并绑定入库。
-     */
-    suspend fun scanAndBindCnUidOnce(
-        context: Context,
-        targetAccountId: String = "",
-    ): String? = withContext(Dispatchers.Default) {
-        _state.value = _state.value.copy(scanning = true, statusMessage = "正在局部放大识别左下角 CN UID...")
-        val bmp = acquireFrameBitmap()
-        if (bmp == null) {
-            _state.value = _state.value.copy(
-                scanning = false,
-                statusMessage = "未获取到副屏画面，请先启动虚拟屏并进入游戏大厅",
-                lastUpdatedAtMs = System.currentTimeMillis(),
-            )
-            return@withContext null
-        }
-        try {
-            val report = AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true)
-            val uid = report.cnUid ?: AccountSwitchVision.recognizeCnUid(bmp)
-            if (uid.isNullOrBlank()) {
-                _state.value = _state.value.copy(
-                    scanning = false,
-                    lastScreen = report.detection.screen,
-                    statusMessage = "未识别到左下角 CN UID，请确认已进入游戏大厅或设置页",
-                    lastUpdatedAtMs = System.currentTimeMillis(),
-                )
-                return@withContext null
-            }
-
-            val masked = AccountProfilePolicy.maskUidForLog(uid)
-            val msg = if (targetAccountId.isNotBlank()) {
-                when (val bindRes = AccountStore.bindCnUid(context, targetAccountId, uid)) {
-                    is BindUidResult.Bound ->
-                        "已识别并绑定 CN UID（$masked）到「${bindRes.boundAccount.displayName}」"
-                    is BindUidResult.Conflict ->
-                        "CN UID（$masked）已绑定给「${bindRes.conflictAccount.displayName}」，未覆盖，请核对当前登录账号"
-                    is BindUidResult.NotFound ->
-                        "已识别 CN UID（$masked），但${bindRes.reason}"
-                }
-            } else {
-                "已识别左下角 CN UID（$masked），可选择对应 QQ 账号一键绑定"
-            }
-
-            _state.value = _state.value.copy(
-                scanning = false,
-                lastScreen = report.detection.screen,
-                detectedCnUid = uid,
-                statusMessage = msg,
-                lastUpdatedAtMs = System.currentTimeMillis(),
-            )
-            RunLog.record(RunLog.Kind.SYS, text = msg)
-            return@withContext uid
-        } finally {
-            if (!bmp.isRecycled) bmp.recycle()
-        }
-    }
-
-    /**
-     * 启动「边操作边自动录制」模式：
-     * 用户只需自己在副屏切一次号，录制器自动抓出沿途出现的 QQ 账号列表与大厅 CN UID。
-     */
-    fun startWatchRecording(context: Context) {
-        if (watchJob?.isActive == true) return
+    fun startAutoScanAllQqAccounts(context: Context) {
+        if (scanJob?.isActive == true) return
         val appCtx = context.applicationContext
-        _state.value = _state.value.copy(
-            watching = true,
-            statusMessage = "录制中：请在副屏正常切一次号，经过账号列表与大厅时将自动采集 QQ 号和 CN UID",
-            lastUpdatedAtMs = System.currentTimeMillis(),
-        )
-        watchJob = scope.launch {
-            while (isActive) {
-                val bmp = acquireFrameBitmap()
-                if (bmp != null) {
-                    try {
-                        val report = AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true)
-                        val cur = _state.value
-                        var nextDiscovered = cur.discoveredAccounts
-                        var nextUid = cur.detectedCnUid
-                        var msg = cur.statusMessage
+        val humanize = AppSettings.load(appCtx).humanizeLevel
 
-                        when (report.detection.screen) {
-                            AccountScreen.QQ_ACCOUNT_PICKER -> {
-                                if (report.qqAccounts.isNotEmpty()) {
-                                    nextDiscovered = mergeDiscovered(cur.discoveredAccounts, report.qqAccounts)
-                                    msg = "录制中：已自动采集 ${nextDiscovered.size} 个 QQ 账号，可继续进大厅采集 CN UID 或点完成"
-                                }
-                            }
+        updateStatus(running = true, msg = "正在准备虚拟副屏与游戏环境…")
+        RunLog.record(RunLog.Kind.TASK, text = "🔍 开始一键全自动扫描 QQ 账号列表")
 
-                            AccountScreen.GAME_LOBBY, AccountScreen.GAME_SETTINGS -> {
-                                val uid = report.cnUid
-                                if (!uid.isNullOrBlank()) {
-                                    nextUid = uid
-                                    val masked = AccountProfilePolicy.maskUidForLog(uid)
-                                    val existing = AccountStore.reload(appCtx).findByCnUid(uid)
-                                    msg = if (existing != null) {
-                                        "录制中：识别到大厅 CN UID（$masked），已对应「${existing.displayName}」"
-                                    } else {
-                                        "录制中：已采集到大厅 CN UID（$masked），可在页面中一键绑定到目标账号"
-                                    }
-                                }
-                            }
+        scanJob = scope.launch {
+            try {
+                // 1. 确保 Shizuku 服务已连接
+                ShizukuGate.refresh()
+                if (!ShizukuGate.status.value.hasShellPower) {
+                    updateStatus(running = false, msg = "Shizuku 未授权或未启动，请先在首页/权限页完成 Shizuku 授权")
+                    return@launch
+                }
+                if (!VirtualScreenClient.state.value.connected) {
+                    updateStatus(running = true, msg = "正在连接虚拟屏服务…")
+                    VirtualScreenClient.bind()
+                    var waited = 0
+                    while (isActive && !VirtualScreenClient.state.value.connected && waited < 5000) {
+                        delay(250)
+                        waited += 250
+                    }
+                    if (!VirtualScreenClient.state.value.connected) {
+                        updateStatus(running = false, msg = "连接虚拟屏服务超时，请稍后重试")
+                        return@launch
+                    }
+                }
 
-                            else -> Unit
-                        }
+                // 2. 若虚拟屏未创建则自动创建并拉起游戏
+                val pkg = RunTargetStore.load(appCtx).ifBlank { DEFAULT_GAME_PKG }
+                if (VirtualScreenClient.state.value.displayId < 0) {
+                    updateStatus(running = true, msg = "正在创建虚拟副屏并启动游戏…")
+                    val vdCfg = VirtualDisplayConfig.load(appCtx)
+                    val id = VirtualScreenClient.createDisplay(vdCfg.width, vdCfg.height, vdCfg.densityDpi)
+                    if (id < 0) {
+                        updateStatus(running = false, msg = "创建虚拟副屏失败，请检查 Shizuku 状态")
+                        return@launch
+                    }
+                    delay(400)
+                    VirtualScreenClient.launchPackage(pkg)
+                    delay(1800)
+                }
 
-                        _state.value = cur.copy(
-                            lastScreen = report.detection.screen,
-                            discoveredAccounts = nextDiscovered,
-                            detectedCnUid = nextUid,
-                            statusMessage = msg,
-                            lastUpdatedAtMs = System.currentTimeMillis(),
-                        )
+                // 3. 全自动导航状态机 → 直达 QQ_ACCOUNT_PICKER 并 3x 放大提取全部 QQ 号
+                val startMs = System.currentTimeMillis()
+                var lastActionKey = ""
+                var sameCount = 0
+                var emptyPickerFrames = 0
+
+                while (isActive) {
+                    if (System.currentTimeMillis() - startMs > MAX_DURATION_MS) {
+                        updateStatus(running = false, msg = "自动扫描超时（>95秒），请检查虚拟屏是否停留在更新/验证弹窗")
+                        RunLog.record(RunLog.Kind.SYS, text = "⚠️ 一键扫描 QQ 账号超时")
+                        return@launch
+                    }
+
+                    val bmp = acquireFrameBitmap()
+                    if (bmp == null) {
+                        delay(POLL_MS)
+                        continue
+                    }
+
+                    val report = try {
+                        AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true)
                     } finally {
                         if (!bmp.isRecycled) bmp.recycle()
                     }
+
+                    val det = report.detection
+                    _state.value = _state.value.copy(
+                        lastScreen = det.screen,
+                        detectedCnUid = report.cnUid ?: _state.value.detectedCnUid,
+                    )
+
+                    when (det.screen) {
+                        AccountScreen.QQ_ACCOUNT_PICKER -> {
+                            val found = report.qqAccounts
+                            if (found.isNotEmpty()) {
+                                val imported = AccountStore.upsertFromScan(appCtx, found)
+                                val maskedList = found.joinToString("、") { AccountProfilePolicy.maskQqForLog(it.qqNumber) }
+                                val okMsg = "✅ 自动识别完成！共扫到 ${found.size} 个 QQ 账号并已导入（当前共 ${imported.size} 个）"
+                                _state.value = _state.value.copy(
+                                    running = false,
+                                    discoveredAccounts = found,
+                                    statusMessage = okMsg,
+                                    lastUpdatedAtMs = System.currentTimeMillis(),
+                                )
+                                RunLog.record(RunLog.Kind.TASK, text = "$okMsg：$maskedList")
+                                return@launch
+                            } else {
+                                emptyPickerFrames++
+                                if (emptyPickerFrames >= 4) {
+                                    updateStatus(running = false, msg = "已到达 QQ 账号列表页，但未识别到有效 QQ 号，请确认手机 QQ 已登录账号")
+                                    return@launch
+                                }
+                                updateStatus(running = true, msg = "已到达账号列表，正在 3 倍放大识别 QQ 号…")
+                                delay(POLL_MS)
+                            }
+                        }
+
+                        AccountScreen.QQ_AUTH_CONFIRM -> {
+                            val pt = det.target(AccountSwitchPolicy.KEY_SWITCH_ACCOUNT)
+                            if (pt != null) {
+                                if (!guardAndCount("qq_switch", lastActionKey, sameCount)) {
+                                    updateStatus(running = false, msg = "反复点击「切换账号」未展开列表，已停止")
+                                    return@launch
+                                }
+                                if (lastActionKey == "qq_switch") sameCount++ else {
+                                    lastActionKey = "qq_switch"; sameCount = 1
+                                }
+                                updateStatus(running = true, msg = "QQ 授权页 → 自动点击「切换账号」…")
+                                tapHumanized(pt, humanize)
+                                delay(AFTER_TAP_MS)
+                            } else {
+                                delay(POLL_MS)
+                            }
+                        }
+
+                        AccountScreen.LOGIN_PAGE -> {
+                            val checked = report.agreementChecked ?: true
+                            val cbPt = det.target(AccountSwitchPolicy.KEY_AGREEMENT_CHECKBOX)
+                            val qqPt = det.target(AccountSwitchPolicy.KEY_QQ_LOGIN)
+                            if (!checked && cbPt != null) {
+                                if (!guardAndCount("login_cb", lastActionKey, sameCount)) {
+                                    updateStatus(running = false, msg = "勾选协议复选框未生效，已停止")
+                                    return@launch
+                                }
+                                if (lastActionKey == "login_cb") sameCount++ else {
+                                    lastActionKey = "login_cb"; sameCount = 1
+                                }
+                                updateStatus(running = true, msg = "登录页 → 自动勾选用户协议…")
+                                tapHumanized(cbPt, humanize)
+                                delay(750)
+                            } else if (qqPt != null) {
+                                if (!guardAndCount("login_qq", lastActionKey, sameCount)) {
+                                    updateStatus(running = false, msg = "点击「QQ登录」未拉起授权窗，已停止")
+                                    return@launch
+                                }
+                                if (lastActionKey == "login_qq") sameCount++ else {
+                                    lastActionKey = "login_qq"; sameCount = 1
+                                }
+                                updateStatus(running = true, msg = "登录页 → 自动点击「QQ登录」…")
+                                tapHumanized(qqPt, humanize)
+                                delay(1800)
+                            } else {
+                                delay(POLL_MS)
+                            }
+                        }
+
+                        AccountScreen.GAME_LOBBY -> {
+                            val pt = det.target(AccountSwitchPolicy.KEY_SETTINGS)
+                            if (pt != null) {
+                                if (!guardAndCount("lobby_set", lastActionKey, sameCount)) {
+                                    updateStatus(running = false, msg = "点击大厅「设置」无响应，已停止")
+                                    return@launch
+                                }
+                                if (lastActionKey == "lobby_set") sameCount++ else {
+                                    lastActionKey = "lobby_set"; sameCount = 1
+                                }
+                                updateStatus(running = true, msg = "当前在游戏大厅 → 自动点右上角「设置」准备退出登录…")
+                                tapHumanized(pt, humanize)
+                                delay(AFTER_TAP_MS)
+                            } else {
+                                delay(POLL_MS)
+                            }
+                        }
+
+                        AccountScreen.GAME_SETTINGS -> {
+                            val pt = det.target(AccountSwitchPolicy.KEY_LOGOUT)
+                            if (pt != null) {
+                                if (!guardAndCount("set_logout", lastActionKey, sameCount)) {
+                                    updateStatus(running = false, msg = "点击「退出登录」未弹出确认框，已停止")
+                                    return@launch
+                                }
+                                if (lastActionKey == "set_logout") sameCount++ else {
+                                    lastActionKey = "set_logout"; sameCount = 1
+                                }
+                                updateStatus(running = true, msg = "设置页 → 自动点击「退出登录」…")
+                                tapHumanized(pt, humanize)
+                                delay(AFTER_TAP_MS)
+                            } else {
+                                delay(POLL_MS)
+                            }
+                        }
+
+                        AccountScreen.LOGOUT_CONFIRM -> {
+                            val pt = det.target(AccountSwitchPolicy.KEY_CONFIRM)
+                            if (pt != null) {
+                                if (!guardAndCount("logout_ok", lastActionKey, sameCount)) {
+                                    updateStatus(running = false, msg = "点击「确认退出」未返回登录页，已停止")
+                                    return@launch
+                                }
+                                if (lastActionKey == "logout_ok") sameCount++ else {
+                                    lastActionKey = "logout_ok"; sameCount = 1
+                                }
+                                updateStatus(running = true, msg = "退出弹窗 → 自动点「确认」返回登录页…")
+                                tapHumanized(pt, humanize)
+                                delay(1800)
+                            } else {
+                                delay(POLL_MS)
+                            }
+                        }
+
+                        AccountScreen.QQ_SECONDARY_AUTH -> {
+                            // 万一误入二次授权，不点同意，直接等待或提示
+                            updateStatus(running = true, msg = "检测到二次授权页，等待切换…")
+                            delay(POLL_MS)
+                        }
+
+                        AccountScreen.UNKNOWN -> {
+                            updateStatus(running = true, msg = "等待游戏加载进入登录页或大厅…")
+                            delay(POLL_MS)
+                        }
+                    }
                 }
-                delay(WATCH_INTERVAL_MS)
+            } catch (t: Throwable) {
+                updateStatus(running = false, msg = "自动扫描异常：${t.message}")
             }
         }
     }
 
-    /** 停止持续伴随录制 */
-    fun stopWatchRecording() {
-        watchJob?.cancel()
-        watchJob = null
-        val cur = _state.value
-        _state.value = cur.copy(
-            watching = false,
-            statusMessage = "已停止录制（共采集 ${cur.discoveredAccounts.size} 个 QQ 账号）",
+    /** 手动停止正在进行的一键自动扫描 */
+    fun stop() {
+        scanJob?.cancel()
+        scanJob = null
+        updateStatus(running = false, msg = "已停止自动识别")
+    }
+
+    private fun updateStatus(running: Boolean, msg: String) {
+        _state.value = _state.value.copy(
+            running = running,
+            statusMessage = msg,
             lastUpdatedAtMs = System.currentTimeMillis(),
         )
     }
 
-    /** 优先零 IPC 取原尺寸扶正图，不可用时兜底拉 JPEG 解码 */
+    private fun guardAndCount(key: String, lastKey: String, count: Int): Boolean =
+        !(key == lastKey && count >= MAX_SAME_RETRY)
+
+    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel) {
+        val radius = when (level) {
+            AppSettings.HumanizeLevel.OFF -> 0f
+            AppSettings.HumanizeLevel.STANDARD -> 0.005f
+            AppSettings.HumanizeLevel.STRONG -> 0.009f
+        }
+        val (hx, hy) = if (radius > 0f) {
+            RunnerPolicy.humanizeOffset(
+                nx = pt.nx,
+                ny = pt.ny,
+                radiusNorm = radius,
+                randX = Random.nextFloat() * 2f - 1f,
+                randY = Random.nextFloat() * 2f - 1f,
+            )
+        } else {
+            pt.nx to pt.ny
+        }
+        VirtualScreenClient.tap(hx, hy)
+    }
+
     private fun acquireFrameBitmap(): Bitmap? {
         VirtualScreenClient.grabLatestBitmap()?.let { return it }
         val jpeg = VirtualScreenClient.grabFrameForOcr() ?: return null
         if (jpeg.isEmpty()) return null
         return runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
-    }
-
-    private fun mergeDiscovered(
-        old: List<QqAccountEntry>,
-        fresh: List<QqAccountEntry>,
-    ): List<QqAccountEntry> {
-        val map = LinkedHashMap<String, QqAccountEntry>()
-        old.forEach { map[it.qqNumber] = it }
-        fresh.forEach { entry ->
-            val prev = map[entry.qqNumber]
-            if (prev == null || (prev.nickname.isBlank() && entry.nickname.isNotBlank())) {
-                map[entry.qqNumber] = entry
-            }
-        }
-        return map.values.toList()
     }
 }

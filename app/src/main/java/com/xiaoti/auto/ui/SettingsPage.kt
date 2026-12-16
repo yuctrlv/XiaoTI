@@ -83,7 +83,7 @@ import top.yukonga.miuix.kmp.basic.Text
 
 private enum class SPage(val title: String) {
     ROOT("设置"),
-    ACCOUNTS("多号轮换与录制"),
+    ACCOUNTS("多号轮换（QQ）"),
     RUN("运行参数"),
     SCREEN("副屏尺寸与方向"),
     PERM("权限与 Shizuku"),
@@ -426,13 +426,13 @@ private fun RootSettings(
     val multiCfg by AccountStore.state.collectAsState()
     LspGroupCard {
         LspPreferenceRow(
-            title = "多号轮换与录制（QQ）",
+            title = "多号轮换（QQ）",
             summary = if (multiCfg.enabled) {
                 "已开启 · ${multiCfg.enabledAccounts.size}/${multiCfg.accounts.size} 个账号参与轮换"
             } else if (multiCfg.accounts.isNotEmpty()) {
-                "已录入 ${multiCfg.accounts.size} 个账号（未开启轮换）"
+                "已导入 ${multiCfg.accounts.size} 个账号（未开启轮换）"
             } else {
-                "一键扫描录制 QQ 号与大厅 CN UID，支持多号自动切号连收"
+                "一键自动识别全部 QQ 账号，支持多号自动切号连收"
             },
             icon = Icons.Filled.AccountCircle,
             onClick = { onGo(SPage.ACCOUNTS) },
