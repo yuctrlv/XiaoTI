@@ -66,13 +66,21 @@ object AccountRecorder {
     /**
      * 一键全自动导航到 QQ 账号选择页并扫描导入全部 QQ 账号。
      */
-    fun startAutoScanAllQqAccounts(context: Context) {
+    fun startAutoScanAllQqAccounts(context: Context) = start(context, null)
+
+    fun switchOnly(context: Context, account: AccountProfile) = start(context, account)
+
+    private fun start(context: Context, target: AccountProfile?) {
+        if (com.xiaoti.auto.automation.AutomationRunner.isRunning()) {
+            updateStatus(false, "请先停止正在运行或暂停的收菜任务")
+            return
+        }
         if (scanJob?.isActive == true) return
         val appCtx = context.applicationContext
         val humanize = AppSettings.load(appCtx).humanizeLevel
 
         updateStatus(running = true, msg = "正在准备虚拟副屏与游戏环境…")
-        RunLog.record(RunLog.Kind.TASK, text = "🔍 开始一键全自动扫描 QQ 账号列表")
+        RunLog.record(RunLog.Kind.TASK, text = if (target == null) "🔍 开始一键全自动扫描 QQ 账号列表" else "仅切号测试，不执行收菜")
 
         scanJob = scope.launch {
             try {
@@ -111,7 +119,22 @@ object AccountRecorder {
                     delay(1800)
                 }
 
+                if (target != null) {
+                    val result = AccountSwitcher.ensureLoggedIn(appCtx, target, { !isActive }) {
+                        updateStatus(true, it)
+                        Log.i("XiaoTi-SwitchOnly", it)
+                    }
+                    val message = when (result) {
+                        is AccountSwitcher.SwitchResult.Success -> result.detail
+                        is AccountSwitcher.SwitchResult.Failed -> result.reason
+                    }
+                    updateStatus(false, message)
+                    Log.i("XiaoTi-SwitchOnly", "结束：$message")
+                    return@launch
+                }
+
                 // 3. 全自动导航状态机 → 直达 QQ_ACCOUNT_PICKER 并 3x 放大提取全部 QQ 号
+                val events = com.xiaoti.auto.automation.EventPopup()
                 val startMs = System.currentTimeMillis()
                 var lastActionKey = ""
                 var sameCount = 0
@@ -131,7 +154,7 @@ object AccountRecorder {
                     }
 
                     val report = try {
-                        AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true)
+                        AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
                     } finally {
                         if (!bmp.isRecycled) bmp.recycle()
                     }
@@ -279,7 +302,13 @@ object AccountRecorder {
                         }
 
                         AccountScreen.UNKNOWN -> {
-                            updateStatus(running = true, msg = "等待游戏加载进入登录页或大厅…")
+                            val navigation = det.target(AccountSwitchPolicy.KEY_CLOSE_EVENT)
+                                ?: det.target(AccountSwitchPolicy.KEY_ENTER_HAZARD)
+                            if (navigation != null && isActive) {
+                                updateStatus(true, "正在通过活动或模式选择页进入大厅")
+                                tapHumanized(navigation, humanize)
+                                delay(AFTER_TAP_MS)
+                            } else updateStatus(true, "等待游戏加载进入登录页或大厅…")
                             delay(POLL_MS)
                         }
                     }

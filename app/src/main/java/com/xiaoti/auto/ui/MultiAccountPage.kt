@@ -173,6 +173,15 @@ fun MultiAccountSubPage() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            if (acc.enabled && !rec.running) {
+                                LspButton(
+                                    text = "只切号",
+                                    kind = LspButtonKind.OUTLINED,
+                                    height = 34.dp,
+                                    fontSize = 12,
+                                    onClick = { AccountRecorder.switchOnly(context, acc) },
+                                )
+                            }
                             Switch(
                                 checked = acc.enabled,
                                 onCheckedChange = { on ->

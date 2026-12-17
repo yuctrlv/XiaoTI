@@ -2,6 +2,8 @@ package com.xiaoti.auto.account
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import com.xiaoti.auto.automation.EventPopup
+import com.xiaoti.auto.automation.locateIn
 import com.xiaoti.auto.account.AccountSwitchPolicy.AccountScreen
 import com.xiaoti.auto.account.AccountSwitchPolicy.NormRect
 import com.xiaoti.auto.account.AccountSwitchPolicy.OcrBox
@@ -65,11 +67,22 @@ object AccountSwitchVision {
     suspend fun inspectFrame(
         bitmap: Bitmap,
         readCnUidIfLoggedIn: Boolean = false,
+        events: EventPopup? = null,
     ): FrameReport {
         val fullOcr = OcrEngine.recognize(bitmap)
         val fullBoxes = toOcrBoxes(fullOcr, bitmap.width, bitmap.height)
         val detection = AccountSwitchPolicy.classifyScreen(fullBoxes)
 
+        if (events != null) {
+            val candidate = if (detection.screen == AccountScreen.UNKNOWN &&
+                detection.targets.isEmpty() && events.eligible("rule_ocr_enter_blacksite", fullOcr.fullText)
+            ) events.locateIn(bitmap) else null
+            if (events.confirm(candidate, fullOcr.fullText) && candidate != null) {
+                val point = AccountSwitchPolicy.NormPoint(
+                    candidate.x.toFloat() / bitmap.width, candidate.y.toFloat() / bitmap.height)
+                return FrameReport(detection.copy(targets = mapOf(AccountSwitchPolicy.KEY_CLOSE_EVENT to point)))
+            }
+        }
         return when (detection.screen) {
             AccountScreen.LOGIN_PAGE -> {
                 val cbRect = AccountSwitchPolicy.computeAgreementCheckboxRect(fullBoxes)

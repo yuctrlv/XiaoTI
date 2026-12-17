@@ -103,6 +103,8 @@ object AccountSwitchPolicy {
     const val KEY_AGREE = "agree"
     const val KEY_SWITCH_ACCOUNT = "switch_account"
     const val KEY_REJECT = "reject"
+    const val KEY_CLOSE_EVENT = "close_event"
+    const val KEY_ENTER_HAZARD = "enter_hazard"
     const val KEY_SETTINGS = "settings"
     const val KEY_LOGOUT = "logout"
     const val KEY_CONFIRM = "confirm"
@@ -283,6 +285,13 @@ object AccountSwitchPolicy {
             )
         }
 
+        val enter = boxes.firstOrNull {
+            it.cx < 0.35f && it.cy > 0.72f && normalize(it.text).contains("前往游玩")
+        }
+        if (enter != null && hasAnyText(boxes, "烽火地带") && hasAnyText(boxes, "全面战场", "黑鹰坠落", "黑潮爆破")) {
+            return ScreenDetection(AccountScreen.UNKNOWN,
+                mapOf(KEY_ENTER_HAZARD to NormPoint(enter.cx, enter.cy)), "模式选择页")
+        }
         return ScreenDetection(AccountScreen.UNKNOWN, detail = "未匹配切号界面")
     }
 

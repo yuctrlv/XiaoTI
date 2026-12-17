@@ -46,6 +46,7 @@ object AccountSwitcher {
         val appCtx = context.applicationContext
         val maskedQq = AccountProfilePolicy.maskQqForLog(targetAccount.qqNumber)
         val humanize = AppSettings.load(appCtx).humanizeLevel
+        var events = com.xiaoti.auto.automation.EventPopup()
         val startMs = System.currentTimeMillis()
 
         var taps = 0
@@ -75,11 +76,12 @@ object AccountSwitcher {
             }
 
             val report = try {
-                AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true)
+                AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
             } finally {
                 if (!bmp.isRecycled) bmp.recycle()
             }
 
+            if (isCancelled()) break
             val det = report.detection
             when (det.screen) {
                 AccountScreen.GAME_LOBBY -> {
@@ -128,10 +130,7 @@ object AccountSwitcher {
                         pickedFromList && outcome == UidVerifyOutcome.UNREADABLE -> {
                             sameActionCount++
                             if (sameActionCount >= 4) {
-                                AccountStore.setActiveAccount(appCtx, targetAccount.id)
-                                val okMsg = "已切入大厅（左下角 UID 暂未读清，继续执行「${targetAccount.displayName}」）"
-                                RunLog.record(RunLog.Kind.SYS, text = okMsg)
-                                return SwitchResult.Success(okMsg, taps)
+                                return SwitchResult.Failed("无法核对大厅 UID，停止切号", taps)
                             }
                             delay(STEP_POLL_MS)
                             continue
@@ -274,6 +273,8 @@ object AccountSwitcher {
                         RunLog.record(RunLog.Kind.ACT, text = "🎯 账号列表命中 QQ $maskedQq（安全区点击，避开右侧×）")
                         tapHumanized(hit.tapPoint, humanize)
                         taps++
+                        // A different login can display the very same event poster again.
+                        if (!pickedFromList) events = com.xiaoti.auto.automation.EventPopup()
                         pickedFromList = true
                         delay(1200L)
                     } else {
@@ -308,7 +309,24 @@ object AccountSwitcher {
                 }
 
                 AccountScreen.UNKNOWN -> {
-                    // 加载中 / 过场动画 / 公告弹窗，静待下一帧
+                    val close = det.target(AccountSwitchPolicy.KEY_CLOSE_EVENT)
+                    if (close != null) {
+                        onStatus("双帧识别到活动弹窗，关闭后继续核对账号")
+                        tapHumanized(close, humanize)
+                        taps++
+                        delay(AFTER_TAP_MS)
+                        continue
+                    }
+                    val enter = det.target(AccountSwitchPolicy.KEY_ENTER_HAZARD)
+                    if (enter != null) {
+                        if (lastActionKey != "hazard") sameActionCount = 0
+                        if (++sameActionCount > 3) return SwitchResult.Failed("未能进入烽火地带", taps)
+                        lastActionKey = "hazard"
+                        onStatus("模式选择页 → 前往游玩")
+                        tapHumanized(enter, humanize)
+                        taps++
+                        delay(AFTER_TAP_MS)
+                    }
                     delay(STEP_POLL_MS)
                 }
             }

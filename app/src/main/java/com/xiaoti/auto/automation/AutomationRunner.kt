@@ -1131,16 +1131,7 @@ object AutomationRunner {
                 val image = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                 image?.let { frame ->
                     try {
-                        val w = frame.width
-                        val h = frame.height
-                        if (w <= h) return@let null
-                        val cw = w / 6
-                        val ch = h / 5
-                        val crop = IntArray(cw * ch)
-                        frame.getPixels(crop, 0, cw, w - cw, 0, cw, ch)
-                        eventPopup.locate(crop, cw, ch, h)?.let { point ->
-                            EventPopup.Target(w - cw + point.x, point.y) to (w to h)
-                        }
+                        eventPopup.locateIn(frame)?.let { it to (frame.width to frame.height) }
                     } finally {
                         frame.recycle()
                     }

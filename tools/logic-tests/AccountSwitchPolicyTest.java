@@ -37,6 +37,12 @@ public class AccountSwitchPolicyTest {
 
     public static void main(String[] args) {
         AccountSwitchPolicy P = AccountSwitchPolicy.INSTANCE;
+        OcrBox play = box("前往游玩ト", .02f, .84f, .2f, .94f);
+        check("mode chooser can advance to lobby", P.classifyScreen(Arrays.asList(
+            box("烽火地带", .01f,.1f,.2f,.2f), play, box("全面战场", .4f,.8f,.6f,.9f)
+        )).target(AccountSwitchPolicy.KEY_ENTER_HAZARD) != null);
+        check("isolated play text is not enough", P.classifyScreen(Arrays.asList(play))
+            .target(AccountSwitchPolicy.KEY_ENTER_HAZARD) == null);
 
         // ── 1. 游戏登录页识别（含协议长句中的「同意」不误判为授权按钮） ──
         List<OcrBox> loginBoxes = Arrays.asList(
