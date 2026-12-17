@@ -21,6 +21,7 @@ object AppSettings {
     const val KEY_AUTO_OPEN_PREVIEW = "auto_open_preview"
     const val KEY_KILL_ON_CLOSE = "kill_on_close"
     const val KEY_AUTO_CLOSE_DISPLAY = "auto_close_display_on_finish"
+    private const val KEY_CLOSE_SESSION = "close_session_on_success"
     const val KEY_HUMANIZE_LEVEL = "humanize_level"
     const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v2"
     const val KEY_ONBOARDING_DONE = "onboarding_done_v2"
@@ -155,6 +156,7 @@ object AppSettings {
         val killOnClose: Boolean = true,
         /** 单轮任务全部正常完成后自动销毁虚拟副屏（省电、不占后台） */
         val autoCloseDisplayOnFinish: Boolean = true,
+        val closeSessionOnSuccess: Boolean = false,
         /** 拟人化点击防风控强度 */
         val humanizeLevel: HumanizeLevel = HumanizeLevel.STANDARD,
         /** 首次进入风险告知与免责声明是否已勾选同意 */
@@ -204,6 +206,7 @@ object AppSettings {
             autoOpenPreview = p.getBoolean(KEY_AUTO_OPEN_PREVIEW, true),
             killOnClose = p.getBoolean(KEY_KILL_ON_CLOSE, true),
             autoCloseDisplayOnFinish = p.getBoolean(KEY_AUTO_CLOSE_DISPLAY, true),
+            closeSessionOnSuccess = p.getBoolean(KEY_CLOSE_SESSION, false),
             humanizeLevel = runCatching { HumanizeLevel.valueOf(p.getString(KEY_HUMANIZE_LEVEL, HumanizeLevel.STANDARD.name)!!) }
                 .getOrDefault(HumanizeLevel.STANDARD),
             disclaimerAccepted = p.getBoolean(KEY_DISCLAIMER_ACCEPTED, false),
@@ -319,6 +322,7 @@ object AppSettings {
                 .putBoolean(KEY_AUTO_OPEN_PREVIEW, s.autoOpenPreview)
                 .putBoolean(KEY_KILL_ON_CLOSE, s.killOnClose)
                 .putBoolean(KEY_AUTO_CLOSE_DISPLAY, s.autoCloseDisplayOnFinish)
+                .putBoolean(KEY_CLOSE_SESSION, s.closeSessionOnSuccess)
                 .putString(KEY_HUMANIZE_LEVEL, s.humanizeLevel.name)
                 .putBoolean(KEY_DISCLAIMER_ACCEPTED, s.disclaimerAccepted)
                 .putBoolean(KEY_ONBOARDING_DONE, s.onboardingDone)

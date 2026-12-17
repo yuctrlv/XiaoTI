@@ -570,15 +570,16 @@ object AutomationRunner {
         RunLog.record(RunLog.Kind.TASK, taskId = profileRef.packageName, text = doneMsg)
 
         // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
-        if (fatalStopDetail.isBlank() && !unattendedRunFlag) {
+        if (fatalStopDetail.isBlank() && failedSwitches == 0) {
             val endSettings = appContext?.let { AppSettings.load(it) }
-            if (endSettings?.autoCloseDisplayOnFinish == true) {
-                if (endSettings.panel == AppSettings.Panel.OVERLAY) {
+            if (endSettings != null && (endSettings.closeSessionOnSuccess ||
+                    (!unattendedRunFlag && endSettings.autoCloseDisplayOnFinish))) {
+                if (endSettings.closeSessionOnSuccess || endSettings.panel == AppSettings.Panel.OVERLAY) {
                     com.xiaoti.auto.ui.OverlayPanel.hide()
                 }
                 val pkg = profileRef.packageName
                 runCatching {
-                    if (endSettings.killOnClose && pkg.isNotBlank()) {
+                    if ((endSettings.closeSessionOnSuccess || endSettings.killOnClose) && pkg.isNotBlank()) {
                         VirtualScreenClient.destroyDisplayAndStop(pkg)
                     } else {
                         VirtualScreenClient.destroyDisplay()

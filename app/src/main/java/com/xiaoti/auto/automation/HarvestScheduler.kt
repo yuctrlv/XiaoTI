@@ -348,7 +348,7 @@ class HarvestForegroundService : Service() {
             RunLog.record(RunLog.Kind.SYS, text = "定时收菜达到 15 分钟上限，已自动停止")
         }
 
-        if (settings.killOnClose) {
+        if (settings.killOnClose && !settings.closeSessionOnSuccess) {
             VirtualScreenClient.destroyDisplayAndStop(profile.packageName)
         }
 

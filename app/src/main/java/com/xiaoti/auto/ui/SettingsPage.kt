@@ -463,10 +463,18 @@ private fun RootSettings(
         LspDivider(indentStart = 64.dp)
         LspSwitchRow(
             title = "任务完成后自动关闭副屏",
-            summary = "本轮收菜与续造全部完成后自动销毁副屏并结束后台游戏，省电不占资源",
+            summary = "正常完成后销毁副屏，是否退出游戏由上方开关决定",
             icon = Icons.Filled.Lock,
             checked = settings.autoCloseDisplayOnFinish,
             onCheckedChange = { onSettingsChange(settings.copy(autoCloseDisplayOnFinish = it)) },
+        )
+        LspDivider(indentStart = 64.dp)
+        LspSwitchRow(
+            title = "任务成功后关闭悬浮窗并退出游戏",
+            summary = "包括常驻悬浮窗和定时任务，同时关闭副屏。开启后优先于上方两个开关",
+            icon = Icons.Filled.Lock,
+            checked = settings.closeSessionOnSuccess,
+            onCheckedChange = { onSettingsChange(settings.copy(closeSessionOnSuccess = it)) },
         )
     }
 
