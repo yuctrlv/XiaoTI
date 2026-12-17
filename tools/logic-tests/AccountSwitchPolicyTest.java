@@ -258,6 +258,15 @@ public class AccountSwitchPolicyTest {
         check("computeEarliestNextReadyMs ignores disabled accounts and picks earliest enabled",
             M.computeEarliestNextReadyMs(Arrays.asList(oldAcc, enabledLater, disabledEarlier)) == 5000L);
 
+        long now = 36_000_000L;
+        check("overdue and unknown stations cannot hide the next future alarm",
+            M.nextAlarmMs(Arrays.asList(0L, now - 300_000L, now + 1_800_000L, now + 900_000L), now)
+                == now + 1_020_000L);
+        check("no future station leaves scheduling to the fallback",
+            M.nextAlarmMs(Arrays.asList(0L, now, now - 1), now) == 0L);
+        check("time spent switching accounts does not shift the alarm",
+            M.nextAlarmMs(Arrays.asList(now + 900_000L), now + 600_000L) == now + 1_020_000L);
+
         check("masking hides middle digits of QQ and CN UID for safe logs",
             "100****01".equals(M.maskQqForLog("100010001"))
                 && "1111****5555".equals(M.maskUidForLog("11112222333344445555")));

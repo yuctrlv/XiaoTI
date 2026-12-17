@@ -1,6 +1,7 @@
 ﻿package com.xiaoti.auto.automation
 
 import android.content.Context
+import kotlinx.coroutines.asContextElement
 import android.graphics.BitmapFactory
 import android.util.Log
 import kotlin.math.abs
@@ -307,7 +308,7 @@ object AutomationRunner {
         }
 
         TemplateMatcher.retain(profile.tasks.flatMap { t -> t.rules.map { it.id } })
-        collectedCountdownsSec.clear()
+        observedFinishTimes.clear()
         stageBreakRequested = false
         fatalStopDetail = ""
         levelsSyncedThisRun = false
@@ -323,6 +324,8 @@ object AutomationRunner {
         job = ownScope.launch {
             try {
                 runAll()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (t: Throwable) {
                 Log.e(TAG, "跑挂了", t)
                 _state.value = _state.value.copy(
@@ -342,7 +345,7 @@ object AutomationRunner {
     @Volatile
     private var mutedTargetPkg: String = ""
 
-    private val collectedCountdownsSec = java.util.Collections.synchronizedList(mutableListOf<Long>())
+    private val observedFinishTimes = java.util.Collections.synchronizedList(mutableListOf<Long>())
 
     @Volatile
     private var stageBreakRequested = false
@@ -431,115 +434,102 @@ object AutomationRunner {
             emptyList()
         }
         val multiMode = multiAccounts.isNotEmpty()
-        val savedBaseStations = if (multiMode) appContext?.let { AppSettings.load(it).dfmStations } else null
+        var failedSwitches = 0
+        do {
+            if (!isActive) return
+            val profile = profileRef
+            val tasks = profile.enabledTasks.filter { it.stepCount > 0 }
+            if (tasks.isEmpty()) break
 
-        try {
-            do {
-                if (!isActive) return
-                val profile = profileRef
-                val tasks = profile.enabledTasks.filter { it.stepCount > 0 }
-                if (tasks.isEmpty()) break
+            if (round > 1) {
+                appContext?.let { ProgressStore.clear(it, profile.packageName) }
+                _state.value = _state.value.copy(
+                    round = round,
+                    detail = "🔁 开始第 $round 轮自动执行…",
+                )
+                RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName, text = "🔁 开始第 $round 轮自动执行")
+                delay(700)
+            }
 
-                if (round > 1) {
-                    appContext?.let { ProgressStore.clear(it, profile.packageName) }
-                    _state.value = _state.value.copy(
-                        round = round,
-                        detail = "🔁 开始第 $round 轮自动执行…",
+            if (multiMode) {
+                val ctx = appContext!!
+                var switchedOkCount = 0
+                for ((accIdx, acc) in multiAccounts.withIndex()) {
+                    if (!isActive) return
+                    val prefix = "账号 ${accIdx + 1}/${multiAccounts.size}「${acc.displayName}」"
+                    val switchRes = AccountSwitcher.ensureLoggedIn(
+                        context = ctx,
+                        targetAccount = acc,
+                        isCancelled = { !isActive },
+                        onStatus = { msg ->
+                            _state.value = _state.value.copy(detail = "$prefix · $msg")
+                        },
                     )
-                    RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName, text = "🔁 开始第 $round 轮自动执行")
-                    delay(700)
-                }
-
-                if (multiMode) {
-                    val ctx = appContext!!
-                    var switchedOkCount = 0
-                    for ((accIdx, acc) in multiAccounts.withIndex()) {
-                        if (!isActive) return
-                        val prefix = "账号 ${accIdx + 1}/${multiAccounts.size}「${acc.displayName}」"
-                        val accStations = if (acc.stationsJson.isBlank()) {
-                            savedBaseStations ?: AppSettings.defaultDfmStations()
-                        } else {
-                            AccountStore.loadAccountStations(ctx, acc.id)
-                        }
-                        AppSettings.save(ctx, AppSettings.load(ctx).copy(dfmStations = accStations))
-
-                        val switchRes = AccountSwitcher.ensureLoggedIn(
-                            context = ctx,
-                            targetAccount = acc,
-                            isCancelled = { !isActive },
-                            onStatus = { msg ->
-                                _state.value = _state.value.copy(detail = "$prefix · $msg")
-                            },
-                        )
-                        when (switchRes) {
-                            is AccountSwitcher.SwitchResult.Success -> {
-                                taps += switchRes.taps
-                                switchedOkCount++
-                                ProgressStore.clear(ctx, profile.packageName)
-                                levelsSyncedThisRun = false
-                                fatalStopDetail = ""
+                    when (switchRes) {
+                        is AccountSwitcher.SwitchResult.Success -> {
+                            taps += switchRes.taps
+                            switchedOkCount++
+                            ProgressStore.clear(ctx, profile.packageName)
+                            levelsSyncedThisRun = false
+                            kotlinx.coroutines.withContext(stationAccount.asContextElement(acc.id)) {
                                 for ((i, task) in tasks.withIndex()) {
-                                    if (!isActive) return
                                     taps += runTask(profile, task, i, tasks.size, history, round)
-                                    if (!isActive) return
+                                    if (!isActive || fatalStopDetail.isNotBlank()) break
                                 }
-                                val updatedStations = AppSettings.load(ctx).dfmStations
-                                AccountStore.saveAccountStations(ctx, acc.id, updatedStations)
-                                AccountStore.markAccountRunCompleted(ctx, acc.id)
-                                RunLog.record(
-                                    RunLog.Kind.TASK,
-                                    taskId = profile.packageName,
-                                    text = "✅ $prefix 本轮完成，已保存独立 4 台倒计时",
-                                )
                             }
+                            if (!isActive) return
+                            if (fatalStopDetail.isNotBlank()) break
+                            AccountStore.markAccountRunCompleted(ctx, acc.id)
+                            RunLog.record(
+                                RunLog.Kind.TASK,
+                                taskId = profile.packageName,
+                                text = "✅ $prefix 本轮完成",
+                            )
+                        }
 
-                            is AccountSwitcher.SwitchResult.Failed -> {
-                                taps += switchRes.taps
-                                RunLog.record(
-                                    RunLog.Kind.SYS,
-                                    taskId = profile.packageName,
-                                    text = "⚠️ $prefix 切号失败（${switchRes.reason}），跳过继续下一账号",
-                                )
-                                _state.value = _state.value.copy(detail = "$prefix 切号失败，继续下一账号…")
-                            }
+                        is AccountSwitcher.SwitchResult.Failed -> {
+                            failedSwitches++
+                            taps += switchRes.taps
+                            RunLog.record(
+                                RunLog.Kind.SYS,
+                                taskId = profile.packageName,
+                                text = "⚠️ $prefix 切号失败（${switchRes.reason}），跳过继续下一账号",
+                            )
+                            _state.value = _state.value.copy(detail = "$prefix 切号失败，继续下一账号…")
                         }
                     }
-                    if (switchedOkCount == 0 && fatalStopDetail.isBlank()) {
-                        fatalStopDetail = "多号轮换全部账号切号失败，请检查副屏 QQ 登录态与日志"
-                    }
-                } else {
-                    for ((i, task) in tasks.withIndex()) {
-                        if (!isActive) return
-                        taps += runTask(profile, task, i, tasks.size, history, round)
-                        if (!isActive) return
-                    }
                 }
-
-                if (loopForeverFlag && isActive && fatalStopDetail.isBlank()) {
-                    round++
-                } else {
-                    break
+                if (switchedOkCount == 0 && fatalStopDetail.isBlank()) {
+                    fatalStopDetail = "多号轮换全部账号切号失败，请检查副屏 QQ 登录态与日志"
                 }
-            } while (isActive)
-        } finally {
-            if (multiMode && savedBaseStations != null) {
-                appContext?.let { ctx ->
-                    AppSettings.save(ctx, AppSettings.load(ctx).copy(dfmStations = savedBaseStations))
+            } else {
+                for ((i, task) in tasks.withIndex()) {
+                    if (!isActive) return
+                    taps += runTask(profile, task, i, tasks.size, history, round)
+                    if (!isActive) return
                 }
             }
-        }
 
+            if (loopForeverFlag && isActive && fatalStopDetail.isBlank()) {
+                round++
+            } else {
+                break
+            }
+        } while (isActive)
         val doneMsg = if (fatalStopDetail.isNotBlank()) {
             fatalStopDetail
         } else {
             // 全部任务与阶段正常跑完后统一清理断点进度，避免下次冷启动误停在最后一步
             appContext?.let { ProgressStore.clear(it, profileRef.packageName) }
-            val minCd = synchronized(collectedCountdownsSec) { collectedCountdownsSec.minOrNull() }
-            val fromCdMs = if (minCd != null && minCd > 0L) System.currentTimeMillis() + (minCd + 120L) * 1000L else 0L
-            val fromMultiMs = if (multiMode) {
-                appContext?.let { AccountProfilePolicy.computeEarliestNextReadyMs(AccountStore.reload(it).accounts) } ?: 0L
-            } else 0L
-            val candidateNextMs = listOf(fromCdMs, fromMultiMs).filter { it > System.currentTimeMillis() }.minOrNull() ?: 0L
+            val finishes = synchronized(observedFinishTimes) { observedFinishTimes.toMutableList() }
+            if (multiMode) {
+                val ctx = requireNotNull(appContext)
+                for (account in AccountStore.reload(ctx).enabledAccounts) {
+                    finishes += AccountStore.loadAccountStations(ctx, account.id)
+                        .filter { it.enabled }.map { it.finishAtMs }
+                }
+            }
+            val candidateNextMs = AccountProfilePolicy.nextAlarmMs(finishes, System.currentTimeMillis())
             if (candidateNextMs > 0L) {
                 appContext?.let { ctx ->
                     val settings = AppSettings.load(ctx)
@@ -557,6 +547,7 @@ object AutomationRunner {
                 }
             }
             when {
+                failedSwitches > 0 -> "多号轮换部分失败，切号失败 $failedSwitches 次，累计点击 $taps 次"
                 multiMode -> "多号轮换完成（${multiAccounts.size} 个账号），累计点击 $taps 次"
                 round > 1 -> "共跑完 $round 轮，累计点击 $taps 次"
                 else -> "全部跑完了，点过 $taps 次"
@@ -564,7 +555,7 @@ object AutomationRunner {
         }
         _state.value = _state.value.copy(
             running = false,
-            finished = fatalStopDetail.isBlank(),
+            finished = fatalStopDetail.isBlank() && failedSwitches == 0,
             paused = false,
             needsUser = false,
             pauseReason = PauseReason.NONE,
@@ -575,7 +566,7 @@ object AutomationRunner {
             tapCount = taps,
             history = history.toList(),
         )
-        Log.i(TAG, if (fatalStopDetail.isBlank()) "✅ $doneMsg" else doneMsg)
+        Log.i(TAG, if (fatalStopDetail.isBlank() && failedSwitches == 0) "✅ $doneMsg" else doneMsg)
         RunLog.record(RunLog.Kind.TASK, taskId = profileRef.packageName, text = doneMsg)
 
         // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
@@ -599,6 +590,21 @@ object AutomationRunner {
         }
     }
 
+    // Coroutine context carries the account across dispatcher changes, including cancellation.
+    private val stationAccount = ThreadLocal<String?>()
+
+    private fun stationSettings(ctx: Context): AppSettings.Snapshot {
+        val settings = AppSettings.load(ctx)
+        val id = stationAccount.get() ?: return settings
+        return settings.copy(dfmStations = AccountStore.loadAccountStations(ctx, id))
+    }
+
+    private fun saveStationSettings(ctx: Context, settings: AppSettings.Snapshot) {
+        val id = stationAccount.get()
+        if (id == null) AppSettings.save(ctx, settings)
+        else AccountStore.saveAccountStations(ctx, id, settings.dfmStations)
+    }
+
     private suspend fun CoroutineScope.runTask(
         initialProfile: AppProfile,
         initialTask: Task,
@@ -609,7 +615,7 @@ object AutomationRunner {
     ): Int {
         var profile = profileRef.takeIf { it.packageName == initialProfile.packageName } ?: initialProfile
         var task = profile.tasks.firstOrNull { it.id == initialTask.id } ?: initialTask
-        val settings = appContext?.let { AppSettings.load(it) } ?: AppSettings.Snapshot()
+        val settings = appContext?.let { stationSettings(it) } ?: AppSettings.Snapshot()
         val enabledStations = settings.dfmStations.filter { it.enabled }.map { it.id }.toSet()
         val selectedCraft = settings.dfmStations.associate { it.id to it.effectiveSelectedItem() }
         val fallbackCraft = settings.dfmStations.associate { it.id to it.effectiveFallbackItem() }
@@ -632,7 +638,7 @@ object AutomationRunner {
         for (stage in stages) {
             if (!isActive || fatalStopDetail.isNotBlank()) break
             // 每个阶段前重新读取最新 AppSettings，确保刚刚在总览页自动识别出的制造台等级立刻生效！
-            val latestSettings = appContext?.let { AppSettings.load(it) } ?: settings
+            val latestSettings = appContext?.let { stationSettings(it) } ?: settings
             val (curSelectedCraft, curFallbackCraft) = resolveEffectiveCraftMaps(latestSettings)
             val stageSteps = resolveStageSteps(task, stage.ruleIds, curSelectedCraft)
             if (stageSteps.isEmpty()) continue
@@ -1609,7 +1615,7 @@ object AutomationRunner {
                         actOn(hit, jpeg)
                         if (step.act == RuleAct.READ_COUNTDOWN && !stageBreakRequested) {
                             appContext?.let { ctx ->
-                                val (freshSelected, _) = resolveEffectiveCraftMaps(AppSettings.load(ctx))
+                                val (freshSelected, _) = resolveEffectiveCraftMaps(stationSettings(ctx))
                                 val refreshed = resolveStageSteps(task, stageRuleIds, freshSelected)
                                 if (refreshed.size == steps.size) {
                                     steps = refreshed
@@ -1940,7 +1946,7 @@ object AutomationRunner {
         if (rule.bindRole == "craft_slot" && rule.bindStation.isNotBlank() && rule.targetText.isNotBlank()) {
             val ctx = appContext
             if (ctx != null) {
-                val stCfg = AppSettings.load(ctx).dfmStations.firstOrNull { it.id == rule.bindStation }
+                val stCfg = stationSettings(ctx).dfmStations.firstOrNull { it.id == rule.bindStation }
                 val itemInfo = com.xiaoti.auto.profit.ProfitRepository.state.value.itemsByStation[rule.bindStation]
                     ?.firstOrNull { it.name.equals(rule.targetText, ignoreCase = true) }
                 if (stCfg != null && itemInfo != null && itemInfo.requiredLevel > stCfg.level) {
@@ -2009,7 +2015,9 @@ object AutomationRunner {
                 }
             }
             if (sec > 0L) {
-                collectedCountdownsSec.add(sec)
+                if (rule.bindStation.isBlank() || stationAccount.get() == null) {
+                    observedFinishTimes.add(System.currentTimeMillis() + sec * 1000L)
+                }
                 appContext?.let { ctx ->
                     if (rule.bindStation.isNotBlank()) {
                         updateStationFinishAt(ctx, rule.bindStation, System.currentTimeMillis() + sec * 1000L)
@@ -2080,18 +2088,18 @@ object AutomationRunner {
     }
 
     private fun updateStationFinishAt(ctx: Context, stationId: String, finishAtMs: Long) {
-        val cfg = AppSettings.load(ctx)
+        val cfg = stationSettings(ctx)
         val updated = cfg.dfmStations.map { st ->
             if (st.id == stationId) st.copy(finishAtMs = finishAtMs) else st
         }
         if (updated != cfg.dfmStations) {
-            AppSettings.save(ctx, cfg.copy(dfmStations = updated))
+            saveStationSettings(ctx, cfg.copy(dfmStations = updated))
         }
     }
 
     /** 刚点击「生产」开始新制造时，按该道具耗时立即推算预计完成时间并记入倒计时调度 */
     private fun recordNewCraftDuration(ctx: Context, stationId: String) {
-        val cfg = AppSettings.load(ctx)
+        val cfg = stationSettings(ctx)
         val st = cfg.dfmStations.firstOrNull { it.id == stationId } ?: return
         val wanted = st.effectiveSelectedItem()
         val item = com.xiaoti.auto.profit.ProfitRepository.state.value.itemsByStation[stationId]
@@ -2100,7 +2108,7 @@ object AutomationRunner {
             ?: item?.durationsByLevel?.values?.minOrNull()
             ?: 0
         if (durSec > 0) {
-            collectedCountdownsSec.add(durSec.toLong())
+            if (stationAccount.get() == null) observedFinishTimes.add(System.currentTimeMillis() + durSec * 1000L)
             updateStationFinishAt(ctx, stationId, System.currentTimeMillis() + durSec * 1000L)
         }
     }
@@ -2159,7 +2167,7 @@ object AutomationRunner {
             }
         }
         if (detected.isEmpty()) return
-        val cfg = AppSettings.load(ctx)
+        val cfg = stationSettings(ctx)
         val snap = com.xiaoti.auto.profit.ProfitRepository.state.value
         var changed = false
         val updatedStations = cfg.dfmStations.map { st ->
@@ -2169,7 +2177,7 @@ object AutomationRunner {
             st.copy(level = lv, recommendedItems = topNames)
         }
         if (changed) {
-            AppSettings.save(ctx, cfg.copy(dfmStations = updatedStations))
+            saveStationSettings(ctx, cfg.copy(dfmStations = updatedStations))
         }
         val summary = boxes.mapNotNull { (id, label, _) -> detected[id]?.let { "$label Lv.$it" } }.joinToString(" · ")
         if (summary.isNotBlank()) {

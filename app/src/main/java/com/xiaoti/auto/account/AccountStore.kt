@@ -46,6 +46,7 @@ object AccountStore {
         }
     }
 
+    @Synchronized
     fun reload(context: Context): MultiAccountConfig {
         val cfg = loadFromDisk(context)
         _state.value = cfg
@@ -157,7 +158,9 @@ object AccountStore {
     fun loadAccountStations(context: Context, accountId: String): List<DfmStationConfig> {
         init(context)
         val raw = _state.value.findById(accountId)?.stationsJson.orEmpty()
-        return if (raw.isBlank()) AppSettings.defaultDfmStations() else AppSettings.parseStations(raw)
+        return if (raw.isBlank()) {
+            AppSettings.load(context).dfmStations.map { it.copy(finishAtMs = 0L) }
+        } else AppSettings.parseStations(raw)
     }
 
     /** 保存指定账号独立的 4 台配置，并自动刷新该账号最早到期倒计时 [AccountProfile.nextReadyAtMs] */
@@ -190,6 +193,7 @@ object AccountStore {
         }
     }
 
+    @Synchronized
     private fun update(context: Context, transform: (MultiAccountConfig) -> MultiAccountConfig) {
         init(context)
         val next = transform(_state.value)

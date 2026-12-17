@@ -82,6 +82,9 @@ enum class UidVerifyOutcome {
 
 /** 多号管理与录制相关的纯逻辑规则 */
 object AccountProfilePolicy {
+    fun nextAlarmMs(finishTimes: List<Long>, now: Long): Long =
+        finishTimes.filter { it > now }.minOrNull()?.plus(120_000L) ?: 0L
+
 
     fun buildAccountId(platform: LoginPlatform, qqNumber: String): String {
         val clean = qqNumber.filter { it.isDigit() }
