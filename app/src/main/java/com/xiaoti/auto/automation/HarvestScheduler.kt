@@ -400,7 +400,7 @@ class HarvestForegroundService : Service() {
         return builder
             .setContentTitle("小替 · 定时收菜")
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_cat)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()
