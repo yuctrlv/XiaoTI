@@ -1,4 +1,5 @@
 import com.xiaoti.auto.account.AccountProfile;
+import com.xiaoti.auto.account.MultiAccountConfig;
 import com.xiaoti.auto.account.AccountProfilePolicy;
 import com.xiaoti.auto.account.AccountSwitchPolicy;
 import com.xiaoti.auto.account.AccountSwitchPolicy.AccountScreen;
@@ -264,6 +265,21 @@ public class AccountSwitchPolicyTest {
         check("computeEarliestNextReadyMs ignores disabled accounts and picks earliest enabled",
             M.computeEarliestNextReadyMs(Arrays.asList(oldAcc, enabledLater, disabledEarlier)) == 5000L);
 
+        List<AccountProfile> profiles = Arrays.asList(enabledLater, disabledEarlier, oldAcc);
+        MultiAccountConfig cfg = new MultiAccountConfig(true, enabledLater.getId(), profiles);
+        check("homepage lists only rotation targets in runner order",
+            cfg.getRotationAccounts().equals(Arrays.asList(oldAcc, enabledLater)));
+        check("homepage starts on active account",cfg.viewedAccount("") == enabledLater);
+        check("browsing another account preserves login",
+            cfg.viewedAccount(oldAcc.getId()) == oldAcc && cfg.getActiveAccountId().equals(enabledLater.getId()));
+        check("disabled selection falls back to active account",
+            cfg.viewedAccount(disabledEarlier.getId()) == enabledLater);
+        check("missing active account falls back to first enabled",
+            new MultiAccountConfig(true,"missing",profiles).viewedAccount("") == oldAcc);
+        check("switch off shows single-account settings",
+            new MultiAccountConfig(false,"",profiles).viewedAccount(oldAcc.getId()) == null);
+        check("one enabled account follows single-account runner",
+            new MultiAccountConfig(true,"",Arrays.asList(oldAcc,disabledEarlier)).getRotationAccounts().isEmpty());
         long now = 36_000_000L;
         check("overdue and unknown stations cannot hide the next future alarm",
             M.nextAlarmMs(Arrays.asList(0L, now - 300_000L, now + 1_800_000L, now + 900_000L), now)

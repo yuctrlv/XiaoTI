@@ -47,6 +47,17 @@ data class MultiAccountConfig(
     val enabledAccounts: List<AccountProfile>
         get() = accounts.filter { it.enabled }.sortedBy { it.order }
 
+    /** 首页和执行器共用同一组轮换账号。浏览配置不改变登录状态。 */
+    val rotationAccounts: List<AccountProfile>
+        get() = if (enabled) enabledAccounts.takeIf { it.size >= 2 }.orEmpty() else emptyList()
+
+    fun viewedAccount(selectedId: String): AccountProfile? {
+        val rotation = rotationAccounts
+        return rotation.firstOrNull { it.id == selectedId }
+            ?: rotation.firstOrNull { it.id == activeAccountId }
+            ?: rotation.firstOrNull()
+    }
+
     fun findById(id: String): AccountProfile? = accounts.firstOrNull { it.id == id }
 
     fun findByQq(qqNumber: String): AccountProfile? {

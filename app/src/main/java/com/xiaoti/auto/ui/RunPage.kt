@@ -1,5 +1,7 @@
 package com.xiaoti.auto.ui
 
+import com.xiaoti.auto.account.AccountStore
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.content.Context
 import android.graphics.Bitmap
 import android.widget.Toast
@@ -104,15 +106,29 @@ fun RunPage(
     val c = LspTheme.colors
     val ready = screen.connected && screen.displayId >= 0
     val steps = profile?.enabledTasks?.flatMap { t -> t.rules.map { t to it } }?.filter { it.second.enabled } ?: emptyList()
-    val switchLocked = auto.running
+    val accounts by AccountStore.state.collectAsState()
+    val rotation = accounts.rotationAccounts
+    var viewedId by rememberSaveable { mutableStateOf("") }
+    val viewed = accounts.viewedAccount(viewedId)
+    val recording by com.xiaoti.auto.account.AccountRecorder.state.collectAsState()
+    val switchLocked = auto.running || recording.running
 
     val frame by VirtualScreenClient.livePreviewFrame.collectAsState()
     val profitState by ProfitRepository.state.collectAsState()
+    val stationsByAccount = remember(rotation, settings.dfmStations, profitState) {
+        rotation.associate { it.id to AccountStore.loadAccountStations(context, it.id) }
+    }
+    val stations = viewed?.let { stationsByAccount.getValue(it.id) } ?: settings.dfmStations
+    fun saveStations(next: List<AppSettings.DfmStationConfig>) {
+        if (switchLocked || AutomationRunner.isRunning()) return
+        if (viewed == null) onSettingsChange(settings.copy(dfmStations = next))
+        else AccountStore.saveAccountStations(context, viewed.id, next)
+    }
     val perm = rememberPermSnapshot()
     val dfmInstalled = remember(context) {
         context.packageManager.getLaunchIntentForPackage("com.tencent.tmgp.dfm") != null
     }
-    var editingStation by remember { mutableStateOf<AppSettings.DfmStationConfig?>(null) }
+    var editingStation by remember(viewed?.id, switchLocked) { mutableStateOf<AppSettings.DfmStationConfig?>(null) }
     var busy by remember { mutableStateOf(false) }
     var sessionActive by remember { mutableStateOf(false) }
     var conflictAppToRestart by remember { mutableStateOf<AppProfile?>(null) }
@@ -490,6 +506,7 @@ fun RunPage(
                         text = when {
                             busy -> "正在准备…"
                             sessionOn -> "停止并关闭副屏"
+                            viewed != null -> "开始轮换（${rotation.size} 个账号）"
                             else -> "开始运行"
                         },
                         fontSize = 14.sp,
@@ -650,7 +667,35 @@ fun RunPage(
                 if (profitState.error.isNotBlank()) {
                     Text(profitState.error, fontSize = 11.sp, color = c.warning)
                 }
-                settings.dfmStations.forEach { st ->
+                if (viewed != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        rotation.forEach { account ->
+                            val enabled = stationsByAccount.getValue(account.id).filter { it.enabled }
+                            val due = enabled.filter { it.finishAtMs > 0L }.minOfOrNull { it.finishAtMs }
+                            val badge = when {
+                                enabled.isEmpty() -> "全部停用"
+                                due == null -> "暂无计时"
+                                due <= nowMs -> "可领取"
+                                else -> {
+                                    val minutes = (due - nowMs + 59_999L) / 60_000L
+                                    if (minutes < 60) "剩${minutes}分" else "剩${minutes / 60}时${minutes % 60}分"
+                                }
+                            }
+                            LspChip(
+                                text = account.displayName + if (account.id == accounts.activeAccountId) " · 当前" else "",
+                                selected = account.id == viewed.id,
+                                subtitle = badge,
+                                onClick = { viewedId = account.id },
+                            )
+                        }
+                    }
+                    Text("正在查看「${viewed.displayName}」的配置，点选账号不会切换游戏登录。",
+                        fontSize = 11.sp, color = c.onSurfaceVariant)
+                }
+                stations.forEach { st ->
                     val ranked = remember(st.id, st.level, st.excludedItems, profitState) {
                         profitState.rankedForStation(st.id, st.level, st.excludedItems)
                     }
@@ -674,10 +719,10 @@ fun RunPage(
                             checked = st.enabled,
                             enabled = !switchLocked,
                             onCheckedChange = { ck ->
-                                val next = settings.dfmStations.map {
+                                val next = stations.map {
                                     if (it.id == st.id) it.copy(enabled = ck) else it
                                 }
-                                onSettingsChange(settings.copy(dfmStations = next))
+                                saveStations(next)
                             },
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -716,7 +761,7 @@ fun RunPage(
                 }
                 LspDivider()
                 LspSwitchRow(
-                    title = "材料不足时自动购买补齐",
+                    title = if (viewed == null) "材料不足时自动购买补齐" else "材料不足时自动购买补齐（所有账号）",
                     summary = if (settings.autoBuyMaterials) "开启后缺材料将自动点击补齐，请注意哈夫币余额" else "关闭时遇到缺材料将跳过当前台子并发通知提醒",
                     checked = settings.autoBuyMaterials,
                     enabled = !switchLocked,
@@ -808,7 +853,7 @@ fun RunPage(
             excluded: List<String> = localExcluded,
         ) {
             val topNames = profitState.rankedForStation(st.id, level, excluded).take(8).map { it.name }
-            val next = settings.dfmStations.map {
+            val next = stations.map {
                 if (it.id == st.id) {
                     it.copy(
                         selectedItem = selected,
@@ -819,12 +864,12 @@ fun RunPage(
                     )
                 } else it
             }
-            onSettingsChange(settings.copy(dfmStations = next))
+            saveStations(next)
             editingStation = null
         }
 
         LspDialog(onDismissRequest = { commitAndClose() }) {
-            Text("${st.name} · 续造与利润选品", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
+            Text((viewed?.let { "${it.displayName} · " } ?: "") + "${st.name} · 续造与利润选品", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
 
             // 制造台等级过滤
             Row(

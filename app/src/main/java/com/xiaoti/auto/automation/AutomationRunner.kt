@@ -6,7 +6,6 @@ import android.graphics.BitmapFactory
 import android.util.Log
 import kotlin.math.abs
 import kotlin.random.Random
-import com.xiaoti.auto.account.AccountProfile
 import com.xiaoti.auto.account.AccountProfilePolicy
 import com.xiaoti.auto.account.AccountStore
 import com.xiaoti.auto.account.AccountSwitcher
@@ -431,11 +430,7 @@ object AutomationRunner {
         var round = 1
         val history = mutableListOf<String>()
         val multiCfg = appContext?.let { AccountStore.reload(it) }
-        val multiAccounts: List<AccountProfile> = if (multiCfg != null && multiCfg.enabled && multiCfg.enabledAccounts.size >= 2) {
-            multiCfg.enabledAccounts
-        } else {
-            emptyList()
-        }
+        val multiAccounts = multiCfg?.rotationAccounts.orEmpty()
         val multiMode = multiAccounts.isNotEmpty()
         var failedSwitches = 0
         do {

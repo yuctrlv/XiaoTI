@@ -154,13 +154,20 @@ object AccountStore {
         return res
     }
 
-    /** 读取指定账号独立的 4 台配置（若未单独配置则返回默认 4 台模板） */
+    /** 读取指定账号独立的 4 台配置（首次沿用单号配置，不继承计时） */
     fun loadAccountStations(context: Context, accountId: String): List<DfmStationConfig> {
         init(context)
         val raw = _state.value.findById(accountId)?.stationsJson.orEmpty()
-        return if (raw.isBlank()) {
+        val stations = if (raw.isBlank()) {
             AppSettings.load(context).dfmStations.map { it.copy(finishAtMs = 0L) }
         } else AppSettings.parseStations(raw)
+        val profits = com.xiaoti.auto.profit.ProfitRepository.state.value
+        return stations.map { station ->
+            if (!station.autoProfit) return@map station
+            val names = profits.rankedForStation(station.id, station.level, station.excludedItems)
+                .take(8).map { it.name }
+            if (names.isEmpty()) station else station.copy(recommendedItems = names)
+        }
     }
 
     /** 保存指定账号独立的 4 台配置，并自动刷新该账号最早到期倒计时 [AccountProfile.nextReadyAtMs] */
