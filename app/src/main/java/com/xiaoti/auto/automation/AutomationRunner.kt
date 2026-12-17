@@ -776,6 +776,7 @@ object AutomationRunner {
         var failedTaps = 0
         var blankTicks = 0
         var missingTicks = 0
+        val eventPopup = EventPopup()
         var waitStartedAt = System.currentTimeMillis()
         var loadingGraceStartedAt = 0L
         var autoHomeAttempts = 0
@@ -1123,6 +1124,37 @@ object AutomationRunner {
                     delay(650)
                     continue
                 }
+            }
+
+            // Never compete with an existing action, blocker, or a manufacturing step.
+            val popupTarget = if (snap.hits.isEmpty() && eventPopup.eligible(step.id, snap.text)) {
+                val image = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                image?.let { frame ->
+                    try {
+                        val w = frame.width
+                        val h = frame.height
+                        if (w <= h) return@let null
+                        val cw = w / 6
+                        val ch = h / 5
+                        val crop = IntArray(cw * ch)
+                        frame.getPixels(crop, 0, cw, w - cw, 0, cw, ch)
+                        eventPopup.locate(crop, cw, ch, h)?.let { point ->
+                            EventPopup.Target(w - cw + point.x, point.y) to (w to h)
+                        }
+                    } finally {
+                        frame.recycle()
+                    }
+                }
+            } else null
+            if (eventPopup.confirm(popupTarget?.first, snap.text) && popupTarget != null &&
+                isActive && !pausedFlag) {
+                val (point, size) = popupTarget
+                val closed = VirtualScreenClient.tap(point.x.toFloat() / size.first, point.y.toFloat() / size.second)
+                if (closed) taps++
+                RunLog.record(RunLog.Kind.ACT, taskId = task.id, ruleId = step.id,
+                    text = "活动弹窗双帧确认，点击关闭键 (${point.x}, ${point.y})，已发送=$closed")
+                delay(850)
+                continue
             }
 
             if (untilRule != null) {
