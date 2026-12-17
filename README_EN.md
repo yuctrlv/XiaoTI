@@ -59,6 +59,8 @@ See [Architecture Docs](docs/ARCHITECTURE.md) for more details.
 
 ## 🚀 Quick Start & Build
 
+> **Frame rate reminder** — After using the virtual display, you may find that the in-game frame rate setting has changed when you next launch the game on your main screen. The cause is unconfirmed. Check the graphics settings before starting a match and restore your preferred setting if needed.
+
 ### 📱 Requirements
 - Android 8.0+ (`minSdk 26`, `targetSdk 36`)
 - [Shizuku](https://shizuku.rikka.app/) installed and running (Wireless Debugging / USB Debugging / Root)

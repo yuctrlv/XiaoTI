@@ -793,6 +793,15 @@ private fun ScreenSettingsSubPage(
         LspInfoRow("显示密度", "${display.densityDpi} dpi（逻辑 ${logicalW}×${logicalH} dp）")
     }
 
+    LspSectionHeader("游戏帧率提醒")
+    LspCard(modifier = Modifier.padding(horizontal = 16.dp)) {
+        Text(
+            "使用副屏后，下次从主屏进入游戏时，帧率档位可能会变化，原因尚未确认。开局前请检查游戏内的画面设置，按需调回常用档位。",
+            fontSize = 13.sp,
+            color = c.onSurfaceVariant,
+        )
+    }
+
     LspSectionHeader("方向预设")
     LspCard(modifier = Modifier.padding(horizontal = 16.dp)) {
         Text(
