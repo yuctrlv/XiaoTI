@@ -358,11 +358,12 @@ class HarvestForegroundService : Service() {
         } else {
             HarvestScheduler.scheduleNext(ctx, settings)
         }
+        val result = AutomationRunner.state.value
         AlertNotifier.notify(
             ctx,
             "sched_done",
             "定时收菜已结束",
-            "「${profile.title}」执行完毕，下次预约：${HarvestScheduler.formatTriggerTime(nextMs)}",
+            "「${profile.title}」${result.detail}，下次预约：${HarvestScheduler.formatTriggerTime(nextMs)}",
         )
     }
 

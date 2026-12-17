@@ -38,6 +38,24 @@ public class RunnerPolicyTest {
     public static void main(String[] args) {
         RunnerPolicy P = RunnerPolicy.INSTANCE;
 
+        com.xiaoti.auto.rules.Similarity matcher = com.xiaoti.auto.rules.Similarity.INSTANCE;
+        String helmet = "DICH-1战术头盔";
+        check("old fuzzy threshold reproduced the recorded false positive",
+            matcher.best(helmet,"DICH-9重型头盔") >= .70f);
+        check("first screen cannot select another model",
+            Arrays.asList("GT5野战背包","H70夜视精英头盔","DICH-9重型头盔","GT5 指挥官买盔","泰坦防弹裝甲")
+                .stream().noneMatch(line -> matcher.craftScore(helmet,line) >= .70f));
+        check("do not accept incorrect title even with identical suffix",
+            matcher.craftScore(helmet,"令DICH-9战术头盔") == 0f);
+        check("DICH-11 cannot satisfy DICH-1",matcher.craftScore(helmet,"DICH-11战术头盔")==0f);
+        check("missing model number is not a match",matcher.craftScore(helmet,"DICH战术头盔")==0f);
+        check("model survives OCR spaces and dash",matcher.craftScore(helmet,"令DICH – 1 战术头盔")>=.72f);
+        check("zero/O OCR tolerance",matcher.craftScore("H09防暴头盔","HO9防暴头盔")>=.72f);
+        check("actual ammo title",matcher.craftScore("7.62x51mm M62","令7.62x51mm M62*120")>=.72f);
+        check("wrong ammo code",matcher.craftScore("7.62x51mm M62","7.62x51mm M61*120")==0f);
+        check("actual scope title",matcher.craftScore("灵眼3/7弹道计算狙击镜","必灵眼3/7弹道计算狙击鏡")>=.72f);
+        check("actual repair kit",matcher.craftScore("精密头盔维修包","今精密头盔维修包")>=.72f);
+
         // ── 1. Timeout policy ──
         check("timeout=0 never times out even after 10 hours",
             !P.isTimedOut(0L, 36_000_000L, 0));

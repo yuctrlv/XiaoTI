@@ -80,6 +80,34 @@ object Similarity {
         return relaxed.coerceIn(0.40f, 0.95f)
     }
 
+    // 制造道具的型号参与身份核对，不能和中文说明一起按编辑距离放宽。
+    private val modelParts = Regex("[A-Z0-9]+")
+    private val separators = Regex("[\\s‐‑–—−-]+")
+    private val quantity = Regex("[*×]\\s*[0-9]+\\s*$")
+
+    private fun craftName(text: String): String =
+        text.uppercase().replace(quantity, "").replace(separators, "")
+
+    fun craftScore(target: String, text: String): Float {
+        val wanted = craftName(target)
+        val actual = craftName(text)
+        if (wanted.isEmpty() || actual.isEmpty()) return 0f
+        val models = modelParts.findAll(wanted).map { it.value }.filter { token -> token.any { it.isDigit() } }.toList()
+        if (models.isNotEmpty()) {
+            val observed = modelParts.findAll(actual).map { it.value }.toList()
+            if (models.any { expected -> observed.none { seen ->
+                    seen == expected || ('0' in expected && seen == expected.replace('0', 'O'))
+                } }) return 0f
+        }
+        return best(wanted, actual)
+    }
+
+    fun findCraft(target: String, lines: List<OcrEngine.Line>, base: Float): Pair<OcrEngine.Line, Float>? {
+        val need = threshold(base, target)
+        return lines.asSequence().map { it to craftScore(target, it.text) }
+            .filter { it.second >= need }.maxByOrNull { it.second }
+    }
+
     /** 在一堆 OCR 行里找最像目标词的那行 */
     fun find(target: String, lines: List<OcrEngine.Line>, base: Float): Pair<OcrEngine.Line, Float>? {
         if (target.isBlank()) return null

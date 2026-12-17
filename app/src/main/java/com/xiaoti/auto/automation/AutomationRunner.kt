@@ -71,6 +71,7 @@ object AutomationRunner {
         val history: List<String> = emptyList(),
         val tapCount: Int = 0,
         val finished: Boolean = false,
+        val incompleteCrafts: Int = 0,
         val lastScore: Float = 0f,
         val topBrief: String = "",
         val needsUser: Boolean = false,
@@ -309,6 +310,7 @@ object AutomationRunner {
 
         TemplateMatcher.retain(profile.tasks.flatMap { t -> t.rules.map { it.id } })
         observedFinishTimes.clear()
+        craftFailures.clear()
         stageBreakRequested = false
         fatalStopDetail = ""
         levelsSyncedThisRun = false
@@ -345,6 +347,7 @@ object AutomationRunner {
     @Volatile
     private var mutedTargetPkg: String = ""
 
+    private val craftFailures = mutableListOf<String>()
     private val observedFinishTimes = java.util.Collections.synchronizedList(mutableListOf<Long>())
 
     @Volatile
@@ -471,6 +474,7 @@ object AutomationRunner {
                             switchedOkCount++
                             ProgressStore.clear(ctx, profile.packageName)
                             levelsSyncedThisRun = false
+                            val before = craftFailures.size
                             kotlinx.coroutines.withContext(stationAccount.asContextElement(acc.id)) {
                                 for ((i, task) in tasks.withIndex()) {
                                     taps += runTask(profile, task, i, tasks.size, history, round)
@@ -479,6 +483,11 @@ object AutomationRunner {
                             }
                             if (!isActive) return
                             if (fatalStopDetail.isNotBlank()) break
+                            if (craftFailures.size > before) {
+                                RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName,
+                                    text = "$prefix 部分完成，未续造：${craftFailures.drop(before).joinToString()}")
+                                continue
+                            }
                             AccountStore.markAccountRunCompleted(ctx, acc.id)
                             RunLog.record(
                                 RunLog.Kind.TASK,
@@ -510,7 +519,7 @@ object AutomationRunner {
                 }
             }
 
-            if (loopForeverFlag && isActive && fatalStopDetail.isBlank()) {
+            if (loopForeverFlag && isActive && fatalStopDetail.isBlank() && craftFailures.isEmpty()) {
                 round++
             } else {
                 break
@@ -547,15 +556,19 @@ object AutomationRunner {
                 }
             }
             when {
+                craftFailures.isNotEmpty() -> "部分完成，未续造：${craftFailures.joinToString("、")}" +
+                    if (failedSwitches > 0) "，切号失败 $failedSwitches 次" else ""
                 failedSwitches > 0 -> "多号轮换部分失败，切号失败 $failedSwitches 次，累计点击 $taps 次"
                 multiMode -> "多号轮换完成（${multiAccounts.size} 个账号），累计点击 $taps 次"
                 round > 1 -> "共跑完 $round 轮，累计点击 $taps 次"
                 else -> "全部跑完了，点过 $taps 次"
             }
         }
+        val succeeded = fatalStopDetail.isBlank() && failedSwitches == 0 && craftFailures.isEmpty()
         _state.value = _state.value.copy(
             running = false,
-            finished = fatalStopDetail.isBlank() && failedSwitches == 0,
+            finished = succeeded,
+            incompleteCrafts = craftFailures.size,
             paused = false,
             needsUser = false,
             pauseReason = PauseReason.NONE,
@@ -566,11 +579,11 @@ object AutomationRunner {
             tapCount = taps,
             history = history.toList(),
         )
-        Log.i(TAG, if (fatalStopDetail.isBlank() && failedSwitches == 0) "✅ $doneMsg" else doneMsg)
+        Log.i(TAG, if (succeeded) "✅ $doneMsg" else doneMsg)
         RunLog.record(RunLog.Kind.TASK, taskId = profileRef.packageName, text = doneMsg)
 
         // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
-        if (fatalStopDetail.isBlank() && failedSwitches == 0) {
+        if (succeeded) {
             val endSettings = appContext?.let { AppSettings.load(it) }
             if (endSettings != null && (endSettings.closeSessionOnSuccess ||
                     (!unattendedRunFlag && endSettings.autoCloseDisplayOnFinish))) {
@@ -1249,7 +1262,8 @@ object AutomationRunner {
 
                 // 智能前瞻匹配（Lookahead）：
                 // 避免把「未登录」这类条件分支放前面时，已登录场景下傻等超时误报人工处理！
-                val lookMax = enclosingLoop?.second?.last ?: steps.lastIndex
+                val nextSlot = (index..steps.lastIndex).firstOrNull { steps[it].bindRole == "craft_slot" }
+                val lookMax = minOf(enclosingLoop?.second?.last ?: steps.lastIndex, nextSlot ?: steps.lastIndex)
                 val doLookahead = RunnerPolicy.allowLookaheadDuringStep(
                     kind = repeatKind,
                     repeatCount = step.repeatCount,
@@ -1259,7 +1273,7 @@ object AutomationRunner {
                     isNotifyStep = step.act == RuleAct.NOTIFY,
                     hasFollowingSteps = index < lookMax,
                 )
-                if (doLookahead) {
+                if (doLookahead && step.bindRole != "craft_slot") {
                     val candidates = RunnerPolicy.lookaheadCandidateIndices(
                         currentIndex = index,
                         stepIds = stepIds,
@@ -1597,8 +1611,9 @@ object AutomationRunner {
                             if (maxTries == 1) {
                                 // 铁闸：第 0 屏直接命中动态道具槽后，同样核对右侧详情标题确为目标道具，防点偏买错！
                                 if (step.bindRole == "craft_slot" && step.targetText.isNotBlank()) {
-                                    val verified = verifyAndEnsureCraftSelected(step, profile, task.id)
+                                    val verified = verifyAndEnsureCraftSelected(step, profile, task.id, hit.target)
                                     if (!verified) {
+                                        craftFailures += step.targetText
                                         val msg = "制造台「${stageName.ifBlank { step.bindStation }}」点选「${step.targetText}」后右侧核对不符，已安全返回总览防买错"
                                         RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "🛑 $msg")
                                         appContext?.let {
@@ -1974,6 +1989,7 @@ object AutomationRunner {
                 val itemInfo = com.xiaoti.auto.profit.ProfitRepository.state.value.itemsByStation[rule.bindStation]
                     ?.firstOrNull { it.name.equals(rule.targetText, ignoreCase = true) }
                 if (stCfg != null && itemInfo != null && itemInfo.requiredLevel > stCfg.level) {
+                    craftFailures += rule.targetText
                     val msg = "${stCfg.name}当前 Lv.${stCfg.level}，无法制造 Lv.${itemInfo.requiredLevel} 的「${itemInfo.name}」，已自动跳过本台"
                     RunLog.record(RunLog.Kind.TASK, ruleId = rule.id, text = "⚠️ $msg")
                     AlertNotifier.notify(ctx, "lv_low_${stCfg.id}", "制造台等级不足已跳过", msg, 5_000)
@@ -1986,6 +2002,7 @@ object AutomationRunner {
         if (rule.bindRole == "no_material") {
             val autoBuy = appContext?.let { AppSettings.load(it).autoBuyMaterials } ?: false
             if (!autoBuy) {
+                craftFailures += "${rule.bindStation}（材料不足）"
                 val msg = rule.notifyText.ifBlank { "检测到缺材料且未开启自动购买，已跳过当前制造台" }
                 appContext?.let { AlertNotifier.notify(it, "no_mat_${rule.bindStation}", "缺材料已跳过本台", msg, 5_000) }
                 RunLog.record(RunLog.Kind.TASK, ruleId = rule.id, score = hit.score, text = "↷ $msg")
@@ -2503,7 +2520,7 @@ object AutomationRunner {
         if (isCraftSlot) {
             appliedCategory = tryFilterCraftCategory(step.bindStation, step.targetText, task.id, step.id)
             // 筛选分类后，页面顶部不再显示「全部类型」，改用目标道具名作为 screenText 配合左侧列表局部 OCR 精准命中
-            val searchRule = if (appliedCategory != null) step.copy(screenText = listOf(step.targetText)) else step
+            val searchRule = step.copy(screenText = listOf(step.targetText))
             if (appliedCategory != null) {
                 foundHit = probeCraftCurrentScreen(searchRule, profile)
                 if (foundHit != null) {
@@ -2553,7 +2570,7 @@ object AutomationRunner {
                         scrollCraftListBackToTop(backupRule)
                     }
                 }
-                val backupSearchRule = if (backupCategory != null) backupRule.copy(screenText = listOf(backupRule.targetText)) else backupRule
+                val backupSearchRule = if (backupRule.targetText.isNotBlank()) backupRule.copy(screenText = listOf(backupRule.targetText)) else backupRule
                 foundHit = probeCraftCurrentScreen(backupSearchRule, profile)
                     ?: scrollToFindHit(
                         rule = backupSearchRule,
@@ -2568,14 +2585,19 @@ object AutomationRunner {
             val tappedOk = actOn(foundHit, jpeg)
             if (stageBreakRequested || !tappedOk) {
                 if (selectedRule.bindRole == "craft_slot") {
+                    if (!stageBreakRequested) {
+                        craftFailures += selectedRule.targetText
+                        stageBreakRequested = true
+                    }
                     VirtualScreenClient.tap(0.05f, 0.08f)
                     delay(800)
                 }
                 return 2
             }
             if (selectedRule.bindRole == "craft_slot" && selectedRule.targetText.isNotBlank()) {
-                val verified = verifyAndEnsureCraftSelected(selectedRule, profile, task.id)
+                val verified = verifyAndEnsureCraftSelected(selectedRule, profile, task.id, foundHit.target)
                 if (!verified) {
+                    craftFailures += selectedRule.targetText
                     val msg = "制造台「${stageName.ifBlank { selectedRule.bindStation }}」点选「${selectedRule.targetText}」后右侧核对不符，已安全返回总览防买错"
                     RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = selectedRule.id, text = "🛑 $msg")
                     appContext?.let {
@@ -2590,6 +2612,7 @@ object AutomationRunner {
             delay(500)
             return 1
         } else if (step.bindRole == "craft_slot" && step.bindStation.isNotBlank()) {
+            craftFailures += step.targetText
             val msg = "制造台「${stageName.ifBlank { step.bindStation }}」滑到底未找到目标道具「${step.targetText}」，已返回总览并跳过本台"
             RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "↷ $msg")
             appContext?.let {
@@ -2704,7 +2727,7 @@ object AutomationRunner {
 
     /**
      * 选品后防买错铁闸：
-     * 点击左侧列表道具后，核对右侧详情面板顶部（x=0.28..0.95, y=0.05..0.55）显示的标题是否确为目标道具。
+     * 点击左侧列表道具后，核对右侧详情面板顶部（x=0.28..0.95, y=0.05..0.36）显示的标题是否确为目标道具。
      * 若因列表惯性未停稳导致点偏到相邻行，立刻在当前已静止的画面重新识别并补点校正（最多 2 次）；
      * 仍不符则返回 false，禁止继续点「一键补齐」与「生产」，宁可跳过本台也绝不买错材料。
      */
@@ -2712,7 +2735,9 @@ object AutomationRunner {
         rule: ScreenRule,
         profile: AppProfile,
         taskId: String,
+        firstTarget: com.xiaoti.auto.ocr.OcrEngine.Line?,
     ): Boolean {
+        var previous = firstTarget
         val wanted = rule.targetText.trim()
         if (wanted.isBlank()) return true
         for (attempt in 0..2) {
@@ -2721,13 +2746,13 @@ object AutomationRunner {
             val ocrLines = runCatching {
                 val bmp = BitmapFactory.decodeByteArray(frame, 0, frame.size) ?: return@runCatching emptyList()
                 try {
-                    com.xiaoti.auto.ocr.OcrEngine.recognize(bmp).lines
+                    com.xiaoti.auto.ocr.OcrEngine.recognize(bmp).let { it.rawLines.ifEmpty { it.lines } }
                 } finally {
                     if (!bmp.isRecycled) bmp.recycle()
                 }
             }.getOrDefault(emptyList())
-            val detailLines = ocrLines.filter { it.nx in 0.28f..0.95f && it.ny in 0.05f..0.55f }
-            val verified = com.xiaoti.auto.rules.Similarity.find(wanted, detailLines, 0.72f)
+            val detailLines = ocrLines.filter { it.nx in 0.28f..0.95f && it.ny in 0.05f..0.36f }
+            val verified = com.xiaoti.auto.rules.Similarity.findCraft(wanted, detailLines, 0.72f)
             if (verified != null) {
                 RunLog.record(
                     RunLog.Kind.ACT,
@@ -2752,12 +2777,18 @@ object AutomationRunner {
                 RunLog.Kind.ACT,
                 taskId = taskId,
                 ruleId = rule.id,
-                text = "⚠ 疑似滑动惯性点偏：目标「$wanted」，右侧实际显示「$actualPreview」，正在静止重选（第 ${attempt + 1}/2 次）",
+                text = "⚠ 详情核对不符：目标「$wanted」，右侧实际显示「$actualPreview」，重新识别列表（第 ${attempt + 1}/2 次）",
             )
             // 在当前已静止的左侧列表区域重新定位目标道具并点击
-            val leftPool = ocrLines.filter { it.nx < 0.35f }
-            val reTarget = com.xiaoti.auto.rules.Similarity.find(wanted, leftPool.ifEmpty { ocrLines }, profile.threshold)?.first
+            val leftPool = ocrLines.filter { it.nx < 0.28f && it.ny in 0.18f..0.97f }
+            val reTarget = com.xiaoti.auto.rules.Similarity.findCraft(wanted, leftPool, profile.threshold)?.first
             if (reTarget != null) {
+                val last = previous
+                if (last != null && abs(last.nx - reTarget.nx) < 0.02f && abs(last.ny - reTarget.ny) < 0.025f) {
+                    // 同一行只等下一帧核对标题，不重复点选。
+                    continue
+                }
+                previous = reTarget
                 VirtualScreenClient.tap(reTarget.nx, reTarget.ny)
                 RunLog.record(
                     RunLog.Kind.ACT,

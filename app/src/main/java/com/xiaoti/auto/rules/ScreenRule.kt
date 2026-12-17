@@ -325,6 +325,10 @@ object Matcher {
 
         fun findTarget(targetText: String): OcrEngine.Line? {
             if (targetText.isBlank()) return null
+            if (rule.bindRole == "craft_slot") {
+                val list = rawTargetPool.filter { it.nx < 0.28f && it.ny in 0.18f..0.97f }
+                return Similarity.findCraft(targetText, list, base)?.first
+            }
             // 目标词优先在保留数字的原始 OCR 行里找（防止 "7.62x51mm M62" / "H09 防暴头盔" 数字被剔除后永远失配）
             return Similarity.find(targetText, rawTargetPool, base)?.first
                 ?: Similarity.find(targetText, cleanTargetPool, base)?.first

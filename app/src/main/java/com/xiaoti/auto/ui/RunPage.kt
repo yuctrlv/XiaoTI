@@ -221,6 +221,7 @@ fun RunPage(
         auto.paused -> "已暂停（等待继续）"
         auto.running && (auto.loopForever || auto.round > 1) -> "正在循环执行 · 第 ${auto.round} 轮"
         auto.running -> "正在自动执行"
+        auto.incompleteCrafts > 0 -> "本轮部分完成"
         auto.finished -> "本轮已执行完毕"
         busy -> "正在准备虚拟副屏…"
         ready -> "已激活 · 副屏 #${screen.displayId}"
@@ -231,6 +232,7 @@ fun RunPage(
     val bannerSummary = when {
         auto.needsUser || auto.paused -> auto.detail
         auto.running -> auto.detail.ifBlank { "目标：${profile?.title.orEmpty()}" }
+        auto.incompleteCrafts > 0 -> auto.detail
         auto.finished -> "累计点击 ${auto.tapCount} 次 · 可随时关闭副屏"
         !shizuku.hasShellPower -> "前往设置授权 Shizuku 后即可创建后台副屏"
         profile != null && steps.isNotEmpty() ->

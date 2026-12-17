@@ -212,6 +212,10 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
                 if (vd != null && vd.display != null) {
                     display = vd
                     flagsTier = index
+                    runCatching {
+                        val main = manager.getDisplay(Display.DEFAULT_DISPLAY)
+                        Log.i(TAG, "建屏时主屏刷新率=${main?.refreshRate}Hz，副屏刷新率=${vd.display.refreshRate}Hz")
+                    }
                     val created = vd.display.displayId
                     displayId = resolveRealDisplayId(manager, created)
                     setFullscreenWindowingMode(displayId)
