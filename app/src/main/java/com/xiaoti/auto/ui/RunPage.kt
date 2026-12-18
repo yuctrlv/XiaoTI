@@ -310,13 +310,8 @@ fun RunPage(
         else -> Triple(c.surfaceVariant, c.onSurface, Icons.Filled.Warning)
     }
 
-    val bannerTitle = when {
-        auto.needsUser -> "需要人工确认"
-        auto.paused -> "已暂停（等待继续）"
-        auto.running && (auto.loopForever || auto.round > 1) -> "正在循环执行 · 第 ${auto.round} 轮"
-        auto.running -> "正在自动执行"
-        auto.incompleteCrafts > 0 -> "本轮部分完成"
-        auto.finished -> "本轮已执行完毕"
+    val display = auto.executionDisplay()
+    val bannerTitle = display?.title ?: when {
         busy -> "正在准备虚拟副屏…"
         manualDisplayOnly && ready -> "纯副屏模式（不执行任务）"
         ready -> "已激活 · 副屏 #${screen.displayId}"
@@ -324,12 +319,8 @@ fun RunPage(
         else -> "Shizuku 未连接"
     }
 
-    val bannerSummary = when {
-        auto.needsUser || auto.paused -> auto.detail
-        auto.running -> auto.detail.ifBlank { "目标：${profile?.title.orEmpty()}" }
+    val bannerSummary = display?.summary ?: when {
         manualDisplayOnly && ready -> "副屏 #${screen.displayId} 已就绪 · 手动操作中，随时可保存原图"
-        auto.incompleteCrafts > 0 -> auto.detail
-        auto.finished -> "累计点击 ${auto.tapCount} 次 · 可随时关闭副屏"
         !shizuku.hasShellPower -> "前往设置授权 Shizuku 后即可创建后台副屏"
         profile != null && steps.isNotEmpty() ->
             "Shizuku uid=${shizuku.uid} · ${profile.title}（${steps.size} 步 · 阈值 ${(settings.threshold * 100).toInt()}%）" +
@@ -662,11 +653,10 @@ fun RunPage(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(14.dp),
                 ) {
-                    Text("本轮执行", fontSize = 12.sp, color = c.onSurfaceVariant)
+                    Text("本轮统计", fontSize = 12.sp, color = c.onSurfaceVariant)
                     Text("${auto.tapCount} 次点击", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
                     Text(
-                        if (auto.stepIndex >= 0 && auto.totalSteps > 0) "进度 ${auto.stepIndex + 1} / ${auto.totalSteps} 步"
-                        else "共 ${steps.size} 条启用步骤",
+                        "共 ${steps.size} 条启用步骤",
                         fontSize = 11.sp,
                         color = c.onSurfaceVariant,
                     )
@@ -919,7 +909,7 @@ fun RunPage(
                 LspCard {
                     Text("运行动态", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface)
                     if (auto.detail.isNotBlank()) {
-                        Text(auto.detail, fontSize = 12.sp, color = c.onSurfaceVariant)
+                        Text(display?.summary ?: auto.detail, fontSize = 12.sp, color = c.onSurfaceVariant)
                     }
                     if (auto.topBrief.isNotBlank()) {
                         LspBadge(text = "最近命中：${auto.topBrief}")

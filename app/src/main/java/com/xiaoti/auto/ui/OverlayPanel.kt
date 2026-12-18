@@ -387,6 +387,7 @@ object OverlayPanel {
         val previewOpen by previewOpenState.collectAsState()
         val touchStamp by lastTouchAt.collectAsState()
         val auto by AutomationRunner.state.collectAsState()
+        val display = auto.executionDisplay()
         val screen by VirtualScreenClient.state.collectAsState()
         val liveFrame by VirtualScreenClient.livePreviewFrame.collectAsState()
         val scope = rememberCoroutineScope()
@@ -514,8 +515,8 @@ object OverlayPanel {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Text("小替", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
-                                Text("拖顶栏移动", fontSize = 9.sp, color = c.onSurfaceVariant.copy(alpha = 0.7f))
+                                Text(display?.title ?: "小替", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.onSurface, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                if (display == null) Text("拖顶栏移动", fontSize = 9.sp, color = c.onSurfaceVariant.copy(alpha = 0.7f))
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -536,18 +537,14 @@ object OverlayPanel {
                                         ),
                                 )
                                 Text(
-                                    text = when {
-                                        auto.needsUser -> "需人工处理 · 可直接点画面"
-                                        auto.paused -> "已暂停 · 手动接管中"
-                                        auto.running && (auto.loopForever || auto.round > 1) -> "循环第${auto.round}轮 · ${auto.tapCount}次"
-                                        auto.running -> "运行中 · ${auto.tapCount}次"
-                                        auto.finished -> "本轮已完成 · 点下方再跑"
+                                    text = display?.summary ?: when {
                                         ready -> "副屏 #${screen.displayId} · ${if (isLandscape) "横屏" else "竖屏"}"
                                         else -> "待命中"
                                     },
                                     fontSize = 10.sp,
                                     color = if (auto.needsUser) c.error else c.onSurfaceVariant,
-                                    maxLines = 1,
+                                    maxLines = 2,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                 )
                             }
                         }
