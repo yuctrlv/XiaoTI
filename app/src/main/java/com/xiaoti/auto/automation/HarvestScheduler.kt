@@ -51,7 +51,12 @@ object HarvestScheduler {
     @Synchronized
     fun enable(context: Context) {
         val settings = AppSettings.load(context)
-        val accounts = com.xiaoti.auto.account.AccountStore.reload(context).rotationAccounts
+        val config = com.xiaoti.auto.account.AccountStore.reload(context)
+        if (config.missingTarget) {
+            clearAlarm(context, enabled = true)
+            return
+        }
+        val accounts = config.rotationAccounts
         val stations = if (accounts.isEmpty()) settings.dfmStations else accounts.flatMap {
             com.xiaoti.auto.account.AccountStore.loadAccountStations(context, it.id)
         }
@@ -268,6 +273,12 @@ class HarvestForegroundService : Service() {
         if (!settings.scheduleEnabled || settings.scheduleNextTriggerMs !in 1L..System.currentTimeMillis()) return
         if (AutomationRunner.isRunning()) {
             HarvestScheduler.consumeDue(ctx)
+            return
+        }
+
+        if (com.xiaoti.auto.account.AccountStore.reload(ctx).missingTarget) {
+            HarvestScheduler.consumeDue(ctx)
+            RunLog.record(RunLog.Kind.SYS, text = "未勾选轮换账号，已跳过定时任务")
             return
         }
 

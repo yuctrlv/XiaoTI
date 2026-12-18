@@ -440,6 +440,12 @@ object AutomationRunner {
         var round = 1
         val history = mutableListOf<String>()
         val multiCfg = appContext?.let { AccountStore.reload(it) }
+        if (multiCfg?.missingTarget == true) {
+            val reason = "已开启多号轮换，请先勾选账号"
+            RunLog.record(RunLog.Kind.SYS, text = reason)
+            _state.value = _state.value.copy(running = false, interrupted = true, detail = reason)
+            return
+        }
         val multiAccounts = multiCfg?.rotationAccounts.orEmpty()
         val multiMode = multiAccounts.isNotEmpty()
         var failedSwitches = 0
@@ -518,6 +524,11 @@ object AutomationRunner {
                         }
 
                         is AccountSwitcher.SwitchResult.Failed -> {
+                            if (multiAccounts.size == 1) {
+                                fatalStopDetail = "$prefix 切号失败 · ${switchRes.reason}"
+                                RunLog.record(RunLog.Kind.TASK, text = fatalStopDetail)
+                                break
+                            }
                             failedSwitches++
                             RunLog.record(RunLog.Kind.TASK, text = "切号失败 · ${switchRes.reason}")
                             taps += switchRes.taps
@@ -575,6 +586,7 @@ object AutomationRunner {
                 craftFailures.isNotEmpty() -> "部分完成，未续造：${craftFailures.joinToString("、")}" +
                     if (failedSwitches > 0) "，切号失败 $failedSwitches 次" else ""
                 failedSwitches > 0 -> "多号轮换部分失败，切号失败 $failedSwitches 次，累计点击 $taps 次"
+                multiAccounts.size == 1 -> "已完成「${multiAccounts.single().displayName}」的任务"
                 multiMode -> "多号轮换完成（${multiAccounts.size} 个账号），累计点击 $taps 次"
                 round > 1 -> "共跑完 $round 轮，累计点击 $taps 次"
                 else -> "全部跑完了，点过 $taps 次"

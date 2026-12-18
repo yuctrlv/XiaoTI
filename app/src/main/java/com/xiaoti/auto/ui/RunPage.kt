@@ -544,6 +544,7 @@ fun RunPage(
                 val canPress = when {
                     busy -> false
                     sessionOn -> true
+                    accounts.missingTarget -> false
                     else -> steps.isNotEmpty() && shizuku.hasShellPower
                 }
                 Box(
@@ -601,6 +602,8 @@ fun RunPage(
                         text = when {
                             busy -> "正在准备…"
                             sessionOn -> "停止并关闭副屏"
+                            accounts.missingTarget -> "请在多号轮换中勾选账号"
+                            rotation.size == 1 -> "开始执行「${rotation.single().displayName}」"
                             viewed != null -> "开始轮换（${rotation.size} 个账号）"
                             else -> "开始运行"
                         },

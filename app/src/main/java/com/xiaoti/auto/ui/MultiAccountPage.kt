@@ -63,16 +63,16 @@ fun MultiAccountSubPage() {
         LspSwitchRow(
             title = "启用多号自动轮换（QQ）",
             summary = if (cfg.enabled) {
-                "已启用 · 当前勾选 ${cfg.enabledAccounts.size} 个账号（≥2 个时自动依次切换收菜）"
+                "已选 ${cfg.enabledAccounts.size} 个账号。单选时只执行指定账号，多选时按顺序执行。"
             } else {
-                "关闭时保持单号运行，互不干扰；开启并勾选 ≥2 个账号后生效"
+                "关闭时执行游戏当前账号。开启后可指定一个或多个账号。"
             },
             icon = Icons.Filled.AccountCircle,
             checked = cfg.enabled,
             onCheckedChange = { on ->
                 AccountStore.setMultiAccountEnabled(context, on)
-                if (on && cfg.enabledAccounts.size < 2) {
-                    Toast.makeText(context, "已开启，请先点下方「一键自动识别」导入至少 2 个 QQ 号", Toast.LENGTH_SHORT).show()
+                if (on && cfg.enabledAccounts.isEmpty()) {
+                    Toast.makeText(context, "请先添加并勾选至少一个账号", Toast.LENGTH_SHORT).show()
                 }
             },
         )

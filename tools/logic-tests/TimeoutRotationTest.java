@@ -16,7 +16,14 @@ public class TimeoutRotationTest {
         check(cfg.getActiveAccountId().equals("a"));
         check(cfg.getRotationAccounts().equals(List.of(a,b)));
         check(new MultiAccountConfig(false,"a",List.of(a,b)).getRotationAccounts().isEmpty());
-        check(new MultiAccountConfig(true,"a",List.of(b)).getRotationAccounts().isEmpty());
+        AccountProfile disabled = new AccountProfile("a",LoginPlatform.QQ,"1","","",false,0,"",0,0);
+        MultiAccountConfig single = new MultiAccountConfig(true,"a",List.of(disabled,b));
+        check(single.getRotationAccounts().equals(List.of(b)));
+        check(single.viewedAccount("a").equals(b));
+        check(!single.getMissingTarget());
+        check(new MultiAccountConfig(true,"a",List.of(b)).getRotationAccounts().equals(List.of(b)));
+        check(new MultiAccountConfig(true,"a",List.of(disabled)).getMissingTarget());
+        check(!new MultiAccountConfig(false,"a",List.of()).getMissingTarget());
         System.out.println("Timeout and rotation checks passed");
     }
 }

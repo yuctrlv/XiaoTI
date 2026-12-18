@@ -49,7 +49,9 @@ data class MultiAccountConfig(
 
     /** 首页和执行器共用同一组轮换账号。浏览配置不改变登录状态。 */
     val rotationAccounts: List<AccountProfile>
-        get() = if (enabled) enabledAccounts.takeIf { it.size >= 2 }.orEmpty() else emptyList()
+        get() = if (enabled) enabledAccounts else emptyList()
+
+    val missingTarget: Boolean get() = enabled && accounts.none { it.enabled }
 
     fun viewedAccount(selectedId: String): AccountProfile? {
         val rotation = rotationAccounts
