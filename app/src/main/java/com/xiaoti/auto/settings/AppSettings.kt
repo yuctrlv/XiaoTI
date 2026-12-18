@@ -26,7 +26,6 @@ object AppSettings {
     const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v2"
     const val KEY_ONBOARDING_DONE = "onboarding_done_v2"
     const val KEY_SCHEDULE_ENABLED = "schedule_enabled"
-    const val KEY_SCHEDULE_INTERVAL_HOURS = "schedule_interval_hours"
     const val KEY_SCHEDULE_NEXT_MS = "schedule_next_ms"
     const val KEY_QUIET_ENABLED = "quiet_hours_enabled"
     const val KEY_QUIET_START = "quiet_start_hour"
@@ -126,7 +125,13 @@ object AppSettings {
     enum class Panel(val label: String, val desc: String) {
         IN_APP("关闭", "不显示悬浮球，只在 App 内操作"),
         OVERLAY("仅运行时", "开始自动运行时弹出，结束后自动收起"),
-        ALWAYS("始终显示", "常驻屏幕边缘，随时看副屏或全局框选截模板"),
+        ALWAYS("始终显示", "启动小替时显示，选择「全部关闭」后会一起关闭"),
+    }
+
+    enum class Completion(val label: String, val description: String) {
+        KEEP("保持原样", "保留副屏和游戏，方便继续操作"),
+        DISPLAY("关闭副屏", "仅关闭副屏，游戏可能回到主屏"),
+        EXIT("全部关闭", "关闭悬浮窗和副屏，同时退出游戏"),
     }
 
     data class Snapshot(
@@ -154,9 +159,7 @@ object AppSettings {
         val autoOpenPreview: Boolean = true,
         /** 结束副屏时彻底关闭目标应用进程（removeTask + force-stop，防弹回前台或挂后台耗电） */
         val killOnClose: Boolean = true,
-        /** 单轮任务全部正常完成后自动销毁虚拟副屏（省电、不占后台） */
-        val autoCloseDisplayOnFinish: Boolean = true,
-        val closeSessionOnSuccess: Boolean = false,
+        val completion: Completion = Completion.EXIT,
         /** 拟人化点击防风控强度 */
         val humanizeLevel: HumanizeLevel = HumanizeLevel.STANDARD,
         /** 首次进入风险告知与免责声明是否已勾选同意 */
@@ -165,8 +168,6 @@ object AppSettings {
         val onboardingDone: Boolean = false,
         /** 定时自动收菜总开关 */
         val scheduleEnabled: Boolean = false,
-        /** 每次任务完成后隔几小时继续收菜（1~24） */
-        val scheduleIntervalHours: Int = 4,
         /** 下一次预计触发时间戳（毫秒，0 = 未预约） */
         val scheduleNextTriggerMs: Long = 0L,
         /** 免打扰时段开关 */
@@ -177,7 +178,7 @@ object AppSettings {
         val muteDuringRun: Boolean = true,
         /** 材料不足时自动购买补齐（默认关，保护哈夫币） */
         val autoBuyMaterials: Boolean = false,
-        /** 安全演练模式：完整演练导航、分类筛选与选品核对，但在购买/生产前自动拦截返回（0消耗测试） */
+        /** 旧版兼容，仅保留已启用用户的购买和生产拦截。 */
         val dryRunMode: Boolean = false,
         /** 特勤处 4 个制造台配置 */
         val dfmStations: List<DfmStationConfig> = defaultDfmStations(),
@@ -205,14 +206,17 @@ object AppSettings {
                 .getOrDefault(AccentColor.TACTICAL_GREEN),
             autoOpenPreview = p.getBoolean(KEY_AUTO_OPEN_PREVIEW, true),
             killOnClose = p.getBoolean(KEY_KILL_ON_CLOSE, true),
-            autoCloseDisplayOnFinish = p.getBoolean(KEY_AUTO_CLOSE_DISPLAY, true),
-            closeSessionOnSuccess = p.getBoolean(KEY_CLOSE_SESSION, false),
+            completion = Completion.entries.find { it.name == p.getString("completion_action", null) } ?: when {
+                p.getBoolean(KEY_CLOSE_SESSION, false) -> Completion.EXIT
+                !p.getBoolean(KEY_AUTO_CLOSE_DISPLAY, true) -> Completion.KEEP
+                p.getBoolean(KEY_KILL_ON_CLOSE, true) -> Completion.EXIT
+                else -> Completion.DISPLAY
+            },
             humanizeLevel = runCatching { HumanizeLevel.valueOf(p.getString(KEY_HUMANIZE_LEVEL, HumanizeLevel.STANDARD.name)!!) }
                 .getOrDefault(HumanizeLevel.STANDARD),
             disclaimerAccepted = p.getBoolean(KEY_DISCLAIMER_ACCEPTED, false),
             onboardingDone = p.getBoolean(KEY_ONBOARDING_DONE, false),
             scheduleEnabled = p.getBoolean(KEY_SCHEDULE_ENABLED, false),
-            scheduleIntervalHours = p.getInt(KEY_SCHEDULE_INTERVAL_HOURS, 4).coerceIn(1, 24),
             scheduleNextTriggerMs = p.getLong(KEY_SCHEDULE_NEXT_MS, 0L).coerceAtLeast(0L),
             quietHoursEnabled = p.getBoolean(KEY_QUIET_ENABLED, false),
             quietStartHour = p.getInt(KEY_QUIET_START, 1).coerceIn(0, 23),
@@ -307,6 +311,25 @@ object AppSettings {
         return arr.toString()
     }
 
+    fun saveSchedule(context: Context, next: Long, enabled: Boolean = true) {
+        prefs(context).edit {
+            remove("schedule_interval_hours")
+            putBoolean(KEY_SCHEDULE_ENABLED, enabled)
+            putLong(KEY_SCHEDULE_NEXT_MS, next)
+        }
+    }
+
+    fun observeSchedule(context: Context, changed: () -> Unit): () -> Unit {
+        val p = prefs(context)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_SCHEDULE_NEXT_MS || key == KEY_SCHEDULE_ENABLED) changed()
+        }
+        p.registerOnSharedPreferenceChangeListener(listener)
+        return { p.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    // 预约由 HarvestScheduler 独立保存，避免旧界面快照覆盖后台预约。
+
     fun save(context: Context, s: Snapshot) {
         prefs(context).edit {
             putBoolean(KEY_DEBUG, s.debugMode)
@@ -321,14 +344,12 @@ object AppSettings {
                 .putString(KEY_ACCENT_COLOR, s.accentColor.name)
                 .putBoolean(KEY_AUTO_OPEN_PREVIEW, s.autoOpenPreview)
                 .putBoolean(KEY_KILL_ON_CLOSE, s.killOnClose)
-                .putBoolean(KEY_AUTO_CLOSE_DISPLAY, s.autoCloseDisplayOnFinish)
-                .putBoolean(KEY_CLOSE_SESSION, s.closeSessionOnSuccess)
+                .putString("completion_action", s.completion.name)
+                .putBoolean(KEY_AUTO_CLOSE_DISPLAY, s.completion != Completion.KEEP)
+                .putBoolean(KEY_CLOSE_SESSION, s.completion == Completion.EXIT)
                 .putString(KEY_HUMANIZE_LEVEL, s.humanizeLevel.name)
                 .putBoolean(KEY_DISCLAIMER_ACCEPTED, s.disclaimerAccepted)
                 .putBoolean(KEY_ONBOARDING_DONE, s.onboardingDone)
-                .putBoolean(KEY_SCHEDULE_ENABLED, s.scheduleEnabled)
-                .putInt(KEY_SCHEDULE_INTERVAL_HOURS, s.scheduleIntervalHours)
-                .putLong(KEY_SCHEDULE_NEXT_MS, s.scheduleNextTriggerMs)
                 .putBoolean(KEY_QUIET_ENABLED, s.quietHoursEnabled)
                 .putInt(KEY_QUIET_START, s.quietStartHour)
                 .putInt(KEY_QUIET_END, s.quietEndHour)

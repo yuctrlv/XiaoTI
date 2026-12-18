@@ -38,7 +38,7 @@ import java.util.Locale
 
 /**
  * 定时自动收菜调度器（基于系统 AlarmManager + 副屏自启前台服务）：
- * - 任务完成后按设定间隔（1~24 小时）自动预约下一次收菜；
+ * - 只按制造倒计时预约，无有效时间时保持开启并等待识别；
  * - 若下一次时间落在免打扰时段，自动顺延到免打扰结束整点；
  * - 到点后由前台服务在虚拟副屏拉起目标游戏执行，不打断主屏使用。
  */
@@ -48,56 +48,47 @@ object HarvestScheduler {
     const val ACTION_HARVEST_ALARM = "com.xiaoti.auto.ACTION_HARVEST_ALARM"
     private const val REQ_CODE = 202612
 
-    /** 纯计算：给出下一次触发时间戳（含免打扰顺延逻辑） */
-    fun computeNextTriggerMs(
-        nowMs: Long,
-        intervalHours: Int,
-        quietEnabled: Boolean,
-        quietStartHour: Int,
-        quietEndHour: Int,
-    ): Long {
-        val hours = intervalHours.coerceIn(1, 24)
-        val raw = nowMs + hours * 3600_000L
-        return applyQuietHoursIfNeeded(raw, quietEnabled, quietStartHour, quietEndHour)
-    }
-
-    /** 若目标时间戳落在免打扰时段，自动顺延到免打扰结束整点 */
-    fun applyQuietHoursIfNeeded(
-        targetMs: Long,
-        quietEnabled: Boolean,
-        quietStartHour: Int,
-        quietEndHour: Int,
-    ): Long {
-        if (!quietEnabled || quietStartHour == quietEndHour) return targetMs
-
-        val cal = Calendar.getInstance().apply { timeInMillis = targetMs }
-        val h = cal.get(Calendar.HOUR_OF_DAY)
-        val inQuiet = if (quietStartHour < quietEndHour) {
-            h in quietStartHour until quietEndHour
+    @Synchronized
+    fun enable(context: Context) {
+        val settings = AppSettings.load(context)
+        val accounts = com.xiaoti.auto.account.AccountStore.reload(context).rotationAccounts
+        val stations = if (accounts.isEmpty()) settings.dfmStations else accounts.flatMap {
+            com.xiaoti.auto.account.AccountStore.loadAccountStations(context, it.id)
+        }
+        val now = System.currentTimeMillis()
+        val earliest = com.xiaoti.auto.account.AccountProfilePolicy.nextAlarmMs(
+            stations.filter { it.enabled }.map { it.finishAtMs }, now,
+        )
+        if (earliest > 0L) {
+            scheduleAtExactMs(context, earliest, "制造倒计时", enabling = true)
         } else {
-            // 跨午夜（例如 23:00 ~ 08:00）
-            h >= quietStartHour || h < quietEndHour
+            clearAlarm(context, enabled = true)
         }
-        if (inQuiet) {
-            if (quietStartHour > quietEndHour && h >= quietStartHour) {
-                cal.add(Calendar.DAY_OF_YEAR, 1)
-            }
-            cal.set(Calendar.HOUR_OF_DAY, quietEndHour)
-            cal.set(Calendar.MINUTE, 0)
-            cal.set(Calendar.SECOND, 0)
-            cal.set(Calendar.MILLISECOND, 0)
-            return cal.timeInMillis
-        }
-        return targetMs
     }
 
-    /** 按精确时间戳预约下一次定时收菜（独立运行态存储，绝不污染静态规则文件） */
+    @Synchronized
+    fun updateQuietHours(context: Context) {
+        val settings = AppSettings.load(context)
+        if (!settings.scheduleEnabled) return
+        val rp = runtimePrefs(context)
+        if (AutomationRunner.isRunning() && settings.scheduleNextTriggerMs <= System.currentTimeMillis()) return
+        val original = rp.getLong("original_ms", settings.scheduleNextTriggerMs)
+        if (original > 0) scheduleAtExactMs(context, original, rp.getString("last_source", null) ?: "恢复预约")
+    }
+
+    @Synchronized
     fun scheduleAtExactMs(
         context: Context,
-        triggerMs: Long,
-        source: String = "定时循环",
+        originalMs: Long,
+        source: String,
+        enabling: Boolean = false,
     ): Long {
         val settings = AppSettings.load(context)
+        val triggerMs = HarvestTiming.trigger(
+            settings.scheduleEnabled, enabling, originalMs, System.currentTimeMillis(),
+            settings.quietHoursEnabled, settings.quietStartHour, settings.quietEndHour,
+        )
+        if (triggerMs == 0L) return 0L
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return 0L
         val pi = alarmPendingIntent(context)
         val showIntent = PendingIntent.getActivity(
@@ -121,41 +112,48 @@ object HarvestScheduler {
         }
         runtimePrefs(context).edit()
             .putLong("next_trigger_ms", triggerMs)
+            .putLong("original_ms", originalMs)
             .putBoolean("overdue_pending", false)
             .putString("last_source", source)
             .apply()
-        AppSettings.save(context, settings.copy(scheduleEnabled = true, scheduleNextTriggerMs = triggerMs))
+        AppSettings.saveSchedule(context, triggerMs)
         RunLog.record(RunLog.Kind.SYS, text = "已预约下次定时收菜（$source）：${formatTriggerTime(triggerMs)}")
         return triggerMs
     }
 
-    /** 预约下一次定时收菜并保存时间戳 */
-    fun scheduleNext(context: Context, settings: AppSettings.Snapshot = AppSettings.load(context)): Long {
-        val triggerMs = computeNextTriggerMs(
-            nowMs = System.currentTimeMillis(),
-            intervalHours = settings.scheduleIntervalHours,
-            quietEnabled = settings.quietHoursEnabled,
-            quietStartHour = settings.quietStartHour,
-            quietEndHour = settings.quietEndHour,
-        )
-        return scheduleAtExactMs(context, triggerMs, source = "固定间隔 ${settings.scheduleIntervalHours}h")
+    // 旧版固定闹钟可能仍在系统中，升级、冷启动及收到旧广播时均检查来源。
+    @Synchronized
+    fun migrateInterval(context: Context) {
+        val source = runtimePrefs(context).getString("last_source", null)
+        if (!HarvestTiming.isLegacyInterval(source)) return
+        if (AppSettings.load(context).scheduleEnabled) enable(context) else cancel(context)
     }
 
-    /** 取消定时收菜预约 */
-    fun cancel(context: Context, settings: AppSettings.Snapshot = AppSettings.load(context)) {
+    @Synchronized
+    fun cancel(context: Context) {
+        clearAlarm(context, enabled = false)
+    }
+
+    /** 仅消费已到期的那一次，避免旧广播或漏跑弹窗清除更新的预约。 */
+    @Synchronized
+    fun consumeDue(context: Context): Boolean {
+        val cfg = AppSettings.load(context)
+        if (!cfg.scheduleEnabled || cfg.scheduleNextTriggerMs !in 1L..System.currentTimeMillis()) return false
+        clearAlarm(context, enabled = true)
+        return true
+    }
+
+    private fun clearAlarm(context: Context, enabled: Boolean) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         am?.cancel(alarmPendingIntent(context))
-        runtimePrefs(context).edit().putLong("next_trigger_ms", 0L).putBoolean("overdue_pending", false).apply()
-        AppSettings.save(context, settings.copy(scheduleEnabled = false, scheduleNextTriggerMs = 0L))
-        RunLog.record(RunLog.Kind.SYS, text = "已取消定时收菜预约")
+        runtimePrefs(context).edit().remove("original_ms").remove("last_source")
+            .putLong("next_trigger_ms", 0L).putBoolean("overdue_pending", false).apply()
+        AppSettings.saveSchedule(context, 0L, enabled)
+        RunLog.record(RunLog.Kind.SYS, text = if (enabled) "等待新的制造倒计时" else "已关闭自动续造")
     }
 
     fun setOverduePending(context: Context, pending: Boolean) {
         runtimePrefs(context).edit().putBoolean("overdue_pending", pending).apply()
-    }
-
-    fun clearOverdue(context: Context) {
-        runtimePrefs(context).edit().putBoolean("overdue_pending", false).apply()
     }
 
     fun isOverdueNeedCatchUp(context: Context): Boolean {
@@ -163,8 +161,9 @@ object HarvestScheduler {
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         if (km?.isKeyguardLocked == true) return false
         val rp = runtimePrefs(context)
-        if (rp.getBoolean("overdue_pending", false)) return true
         val settings = AppSettings.load(context)
+        if (!settings.scheduleEnabled || settings.scheduleNextTriggerMs <= 0L) return false
+        if (rp.getBoolean("overdue_pending", false)) return true
         val nextMs = rp.getLong("next_trigger_ms", settings.scheduleNextTriggerMs)
         return settings.scheduleEnabled && nextMs in 1L..(System.currentTimeMillis() - 30_000L)
     }
@@ -199,12 +198,14 @@ object HarvestScheduler {
 class HarvestAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
+        HarvestScheduler.migrateInterval(context)
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) return
         val settings = AppSettings.load(context)
         RunLog.init(context, settings.runLog)
 
         if (action == Intent.ACTION_BOOT_COMPLETED) {
             if (settings.scheduleEnabled && settings.scheduleNextTriggerMs > System.currentTimeMillis()) {
-                HarvestScheduler.scheduleAtExactMs(context, settings.scheduleNextTriggerMs, source = "开机恢复预约")
+                HarvestScheduler.updateQuietHours(context)
             } else if (settings.scheduleEnabled && settings.scheduleNextTriggerMs > 0L) {
                 HarvestScheduler.setOverduePending(context, true)
             }
@@ -212,7 +213,7 @@ class HarvestAlarmReceiver : BroadcastReceiver() {
         }
 
         if (action != HarvestScheduler.ACTION_HARVEST_ALARM) return
-        if (!settings.scheduleEnabled) return
+        if (!settings.scheduleEnabled || settings.scheduleNextTriggerMs !in 1L..System.currentTimeMillis()) return
 
         val svc = Intent(context, HarvestForegroundService::class.java)
         runCatching {
@@ -264,7 +265,11 @@ class HarvestForegroundService : Service() {
         val settings = AppSettings.load(ctx)
         RunLog.init(ctx, settings.runLog)
         com.xiaoti.auto.profit.ProfitRepository.init(ctx)
-        if (!settings.scheduleEnabled) return
+        if (!settings.scheduleEnabled || settings.scheduleNextTriggerMs !in 1L..System.currentTimeMillis()) return
+        if (AutomationRunner.isRunning()) {
+            HarvestScheduler.consumeDue(ctx)
+            return
+        }
 
         // 1. 锁屏防呆：锁屏状态下部分机型禁止后台拉起副屏，挂起等待解锁桌面后自动补跑
         val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
@@ -279,8 +284,8 @@ class HarvestForegroundService : Service() {
         val (pct, charging) = batteryStatus(ctx)
         if (pct in 0..19 && !charging) {
             RunLog.record(RunLog.Kind.SYS, text = "电量仅 $pct% 且未充电，跳过本次定时收菜")
-            AlertNotifier.notify(ctx, "sched_battery", "跳过本次定时收菜", "手机电量仅 $pct%（未充电），已自动顺延至下一周期")
-            HarvestScheduler.scheduleNext(ctx, settings)
+            AlertNotifier.notify(ctx, "sched_battery", "跳过本次定时收菜", "手机电量仅 $pct%（未充电），本次未执行，请充电后手动运行")
+            HarvestScheduler.consumeDue(ctx)
             return
         }
 
@@ -292,7 +297,7 @@ class HarvestForegroundService : Service() {
             ?: apps.firstOrNull()
         if (profile == null || profile.enabledTasks.isEmpty()) {
             RunLog.record(RunLog.Kind.SYS, text = "定时收菜取消：尚未配置可执行的应用规则")
-            HarvestScheduler.scheduleNext(ctx, settings)
+            HarvestScheduler.consumeDue(ctx)
             return
         }
 
@@ -320,6 +325,7 @@ class HarvestForegroundService : Service() {
             return
         }
 
+        if (!HarvestScheduler.consumeDue(ctx) || AutomationRunner.isRunning()) return
         val cfg = VirtualDisplayConfig.load(ctx)
         if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
             VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
@@ -348,16 +354,9 @@ class HarvestForegroundService : Service() {
             RunLog.record(RunLog.Kind.SYS, text = "定时收菜达到 15 分钟上限，已自动停止")
         }
 
-        if (settings.killOnClose && !settings.closeSessionOnSuccess) {
-            VirtualScreenClient.destroyDisplayAndStop(profile.packageName)
-        }
+        if (!AppSettings.load(ctx).scheduleEnabled) return
 
-        val countdownNextMs = AutomationRunner.countdownScheduledTriggerMs()
-        val nextMs = if (countdownNextMs > System.currentTimeMillis()) {
-            countdownNextMs
-        } else {
-            HarvestScheduler.scheduleNext(ctx, settings)
-        }
+        val nextMs = AppSettings.load(ctx).scheduleNextTriggerMs
         val result = AutomationRunner.state.value
         AlertNotifier.notify(
             ctx,

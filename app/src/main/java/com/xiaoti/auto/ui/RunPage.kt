@@ -131,6 +131,7 @@ fun RunPage(
     var editingStation by remember(viewed?.id, switchLocked) { mutableStateOf<AppSettings.DfmStationConfig?>(null) }
     var busy by remember { mutableStateOf(false) }
     var sessionActive by remember { mutableStateOf(false) }
+    var manualDisplayOnly by remember { mutableStateOf(false) }
     var conflictAppToRestart by remember { mutableStateOf<AppProfile?>(null) }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
 
@@ -156,9 +157,11 @@ fun RunPage(
     LaunchedEffect(auto.running, ready) {
         if (auto.running) {
             sessionActive = true
+            manualDisplayOnly = false
         } else {
             if (!ready) {
                 sessionActive = false
+                manualDisplayOnly = false
                 onShowPreviewChange(false)
             }
             // 运行结束后同步自动识别到的制造台真实等级（Lv.1~3）到首页显示
@@ -207,6 +210,7 @@ fun RunPage(
                 retryCap = settings.maxRetry,
             )
             sessionActive = true
+            manualDisplayOnly = false
             if (settings.panel == AppSettings.Panel.OVERLAY || settings.panel == AppSettings.Panel.ALWAYS) {
                 if (OverlayPanel.canShow(context)) {
                     OverlayPanel.show(context, startExpanded = settings.autoOpenPreview)
@@ -216,6 +220,80 @@ fun RunPage(
             }
         } finally {
             busy = false
+        }
+    }
+
+    // TEMP: 仅开启虚拟副屏并启动目标游戏，不运行任何自动化任务（用于采图/多账号调试）
+    suspend fun openDisplayOnly(p: AppProfile) {
+        busy = true
+        try {
+            if (!VirtualScreenClient.state.value.connected) {
+                if (!VirtualScreenClient.bind()) return
+                var waited = 0L
+                while (!VirtualScreenClient.state.value.connected && waited < 3_000L) {
+                    delay(150)
+                    waited += 150
+                }
+                if (!VirtualScreenClient.state.value.connected) {
+                    Toast.makeText(context, "副屏服务连接超时，请检查 Shizuku", Toast.LENGTH_SHORT).show()
+                    return
+                }
+            }
+            if (p.packageName.isNotBlank()) {
+                val onMain = withContext(Dispatchers.IO) {
+                    VirtualScreenClient.isPackageRunningOnMain(p.packageName)
+                }
+                if (onMain) {
+                    Toast.makeText(context, "游戏正在主屏运行，请先关闭主屏游戏再开副屏", Toast.LENGTH_LONG).show()
+                    return
+                }
+            }
+            if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
+                val cfg = VirtualDisplayConfig.load(context)
+                withContext(Dispatchers.IO) {
+                    VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
+                }
+                delay(900)
+            }
+            if (p.packageName.isNotBlank()) {
+                withContext(Dispatchers.IO) { VirtualScreenClient.launchPackage(p.packageName) }
+                delay(600)
+            }
+            manualDisplayOnly = true
+            sessionActive = true
+            onShowPreviewChange(true)
+            Toast.makeText(context, "纯副屏已打开（不执行任务），可在下方预览手动操作并存原图", Toast.LENGTH_SHORT).show()
+        } finally {
+            busy = false
+        }
+    }
+
+    // TEMP: 将当前副屏原尺寸无损帧保存为 PNG 到应用专属 captures 目录，便于 adb pull 采图
+    fun captureDisplayPng() {
+        scope.launch {
+            val savedName = withContext(Dispatchers.IO) {
+                val dir = java.io.File(context.getExternalFilesDir(null), "captures").apply { mkdirs() }
+                val ts = java.text.SimpleDateFormat("HHmmss_SSS", java.util.Locale.US).format(java.util.Date())
+                val bmp = VirtualScreenClient.grabLatestBitmap()
+                if (bmp != null) {
+                    val file = java.io.File(dir, "cap_$ts.png")
+                    try {
+                        java.io.FileOutputStream(file).use { out ->
+                            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                        file.name
+                    } finally {
+                        bmp.recycle()
+                    }
+                } else {
+                    val jpg = VirtualScreenClient.grabFrameForOcr(100) ?: return@withContext null
+                    val file = java.io.File(dir, "cap_$ts.jpg")
+                    file.writeBytes(jpg)
+                    file.name
+                }
+            }
+            val msg = if (savedName != null) "已保存副屏原图：$savedName" else "未获取到副屏画面，请稍后再试"
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -240,6 +318,7 @@ fun RunPage(
         auto.incompleteCrafts > 0 -> "本轮部分完成"
         auto.finished -> "本轮已执行完毕"
         busy -> "正在准备虚拟副屏…"
+        manualDisplayOnly && ready -> "纯副屏模式（不执行任务）"
         ready -> "已激活 · 副屏 #${screen.displayId}"
         shizuku.hasShellPower -> "Shizuku 已就绪"
         else -> "Shizuku 未连接"
@@ -248,6 +327,7 @@ fun RunPage(
     val bannerSummary = when {
         auto.needsUser || auto.paused -> auto.detail
         auto.running -> auto.detail.ifBlank { "目标：${profile?.title.orEmpty()}" }
+        manualDisplayOnly && ready -> "副屏 #${screen.displayId} 已就绪 · 手动操作中，随时可保存原图"
         auto.incompleteCrafts > 0 -> auto.detail
         auto.finished -> "累计点击 ${auto.tapCount} 次 · 可随时关闭副屏"
         !shizuku.hasShellPower -> "前往设置授权 Shizuku 后即可创建后台副屏"
@@ -403,6 +483,29 @@ fun RunPage(
                         )
                     }
                     Spacer(Modifier.height(6.dp))
+                } else if (ready && manualDisplayOnly) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LspButton(
+                            text = "保存当前副屏原图",
+                            kind = LspButtonKind.TONAL,
+                            height = 40.dp,
+                            fontSize = 13,
+                            modifier = Modifier.weight(1f),
+                            onClick = { captureDisplayPng() },
+                        )
+                        LspButton(
+                            text = if (showPreview) "收起预览" else "展开预览",
+                            kind = LspButtonKind.OUTLINED,
+                            height = 40.dp,
+                            fontSize = 13,
+                            modifier = Modifier.weight(0.75f),
+                            onClick = { onShowPreviewChange(!showPreview) },
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
                 } else if (ready && (auto.finished || sessionActive)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -476,6 +579,7 @@ fun RunPage(
                                             }
                                         }
                                         sessionActive = false
+                                        manualDisplayOnly = false
                                     } else {
                                         scope.launch {
                                             val p = profile ?: return@launch
@@ -513,6 +617,39 @@ fun RunPage(
                         fontWeight = FontWeight.Bold,
                         color = actionFg,
                     )
+                }
+
+                // TEMP: 临时入口——仅开副屏不跑任务，方便手动切换账号与采图
+                if (!sessionOn) {
+                    Spacer(Modifier.height(8.dp))
+                    val canOpenOnly = !busy && shizuku.hasShellPower && profile != null
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .lspPressBounce(
+                                enabled = canOpenOnly,
+                                pressedScale = 0.97f,
+                                onClick = if (canOpenOnly) {
+                                    {
+                                        scope.launch {
+                                            val p = profile ?: return@launch
+                                            openDisplayOnly(p)
+                                        }
+                                    }
+                                } else null,
+                            )
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(bannerFg.copy(alpha = if (canOpenOnly) 0.14f else 0.06f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "仅开副屏（不执行任务 · 采图用）",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = bannerFg.copy(alpha = if (canOpenOnly) 0.95f else 0.45f),
+                        )
+                    }
                 }
             }
 
@@ -611,12 +748,20 @@ fun RunPage(
                             Text("副屏画面", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface)
                             Text("可直接向副屏注入点击", fontSize = 11.sp, color = c.onSurfaceVariant)
                         }
-                        LspBadge(
-                            text = "收起",
-                            bg = c.surfaceVariant,
-                            fg = c.onSurfaceVariant,
-                            onClick = { onShowPreviewChange(false) },
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LspBadge(
+                                text = "存原图",
+                                bg = c.primaryContainer,
+                                fg = c.onPrimaryContainer,
+                                onClick = { captureDisplayPng() },
+                            )
+                            LspBadge(
+                                text = "收起",
+                                bg = c.surfaceVariant,
+                                fg = c.onSurfaceVariant,
+                                onClick = { onShowPreviewChange(false) },
+                            )
+                        }
                     }
                     val isPortrait = frame?.let { it.height > it.width } ?: !screen.isLandscapeNow
                     PreviewBox(

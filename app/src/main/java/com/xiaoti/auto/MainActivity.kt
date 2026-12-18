@@ -94,6 +94,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        HarvestScheduler.migrateInterval(this)
         enableEdgeToEdge()
         ShizukuGate.init()
         AccountStore.init(applicationContext)
@@ -103,7 +104,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
 
         setContent {
-            AppRoot()
+            AppRoot(window)
         }
     }
 
@@ -122,9 +123,13 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 }
 
 @Composable
-private fun AppRoot() {
+private fun AppRoot(window: android.view.Window) {
     val context = LocalContext.current
     var settings by remember { mutableStateOf(AppSettings.load(context)) }
+    androidx.compose.runtime.DisposableEffect(context) {
+        val unsubscribe = AppSettings.observeSchedule(context) { settings = AppSettings.load(context) }
+        onDispose { unsubscribe() }
+    }
     val miuixMode = when (settings.themeMode) {
         AppSettings.ThemeMode.SYSTEM -> ColorSchemeMode.System
         AppSettings.ThemeMode.LIGHT -> ColorSchemeMode.Light
@@ -138,6 +143,14 @@ private fun AppRoot() {
             themeMode = settings.themeMode,
             accentColor = settings.accentColor,
         ) {
+            // 系统主题和应用主题可以不同，系统栏图标应跟随当前页面的实际底色。
+            val dark = LspTheme.colors.isDark
+            val view = androidx.compose.ui.platform.LocalView.current
+            androidx.compose.runtime.SideEffect {
+                val bars = androidx.core.view.WindowCompat.getInsetsController(window, view)
+                bars.isAppearanceLightStatusBars = !dark
+                bars.isAppearanceLightNavigationBars = !dark
+            }
             App(
                 settings = settings,
                 onSettingsUpdated = { next ->
@@ -222,7 +235,7 @@ private fun App(
     }
 
     fun launchCatchUpNow() {
-        HarvestScheduler.clearOverdue(context)
+        if (!HarvestScheduler.consumeDue(context)) return
         val target = apps.firstOrNull { it.packageName == DFM_PACKAGE } ?: apps.firstOrNull() ?: return
         catchUpScope.launch {
             ShizukuGate.refresh()
@@ -288,11 +301,6 @@ private fun App(
     val current: AppProfile? = apps.firstOrNull { it.packageName == DFM_PACKAGE } ?: apps.firstOrNull()
     val tabs = Tab.entries
 
-    fun saveApp(profile: AppProfile) {
-        apps = AppStore.upsert(context, profile)
-        AutomationRunner.updateProfile(profile)
-    }
-
     LaunchedEffect(shizuku.state) {
         if (shizuku.state == ShizukuGate.State.READY) {
             VirtualScreenClient.bind()
@@ -345,12 +353,8 @@ private fun App(
                             settings = settings,
                             onSettingsChange = onSettingsUpdated,
                             shizuku = shizuku,
-                            profile = current,
                             onOpenOnboarding = { replayOnboarding = true },
                             onOpenDisclaimer = { replayDisclaimer = true },
-                            onProfileUpdated = { updated ->
-                                saveApp(updated)
-                            },
                         )
                     }
                 }
@@ -462,8 +466,7 @@ private fun App(
             },
             onDismiss = {
                 catchUpCountdown = 0
-                HarvestScheduler.clearOverdue(context)
-                HarvestScheduler.scheduleNext(context, settings)
+                HarvestScheduler.consumeDue(context)
             },
         )
     }

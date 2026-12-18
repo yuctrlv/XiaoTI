@@ -152,12 +152,7 @@ fun MultiAccountSubPage() {
                                 }
                             }
                             Text(
-                                "QQ：${AccountProfilePolicy.maskQqForLog(acc.qqNumber)} · " +
-                                    if (acc.cnUid.isNotBlank()) {
-                                        "UID：${AccountProfilePolicy.maskUidForLog(acc.cnUid)}"
-                                    } else {
-                                        "UID：首次自动绑定"
-                                    },
+                                "QQ：${AccountProfilePolicy.maskQqForLog(acc.qqNumber)}",
                                 fontSize = 12.sp,
                                 color = c.onSurfaceVariant,
                             )
@@ -197,6 +192,10 @@ fun MultiAccountSubPage() {
                             )
                         }
                     }
+                    Text(
+                        "UID：${acc.cnUid.ifBlank { "首次自动绑定" }}",
+                        fontSize = 13.sp, color = c.onSurface,
+                    )
                 }
             }
         }

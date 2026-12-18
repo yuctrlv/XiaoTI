@@ -197,12 +197,4 @@ object AccountProfilePolicy {
         }
     }
 
-    /** 日志/UI 脱敏显示 CN UID（例：123456789012345678901 -> 1234****8901） */
-    fun maskUidForLog(cnUid: String): String {
-        val clean = cnUid.trim()
-        return when {
-            clean.length <= 6 -> "****"
-            else -> "${clean.take(4)}****${clean.takeLast(4)}"
-        }
-    }
 }

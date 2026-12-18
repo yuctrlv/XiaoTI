@@ -90,7 +90,7 @@ object AccountSwitcher {
                     when {
                         // 刚选完号进大厅、或一开始就恰好在目标号上
                         !needLogoutFirst && outcome == UidVerifyOutcome.MATCHED -> {
-                            val okMsg = "账号核对通过：「${targetAccount.displayName}」（UID ${AccountProfilePolicy.maskUidForLog(uid.orEmpty())}）"
+                            val okMsg = "账号核对通过：「${targetAccount.displayName}」（UID ${uid.orEmpty()}）"
                             AccountStore.setActiveAccount(appCtx, targetAccount.id)
                             RunLog.record(RunLog.Kind.TASK, text = "✅ $okMsg")
                             onStatus(okMsg)
@@ -102,7 +102,7 @@ object AccountSwitcher {
                             when (val bindRes = AccountStore.bindCnUid(appCtx, targetAccount.id, cleanUid)) {
                                 is BindUidResult.Bound -> {
                                     AccountStore.setActiveAccount(appCtx, targetAccount.id)
-                                    val okMsg = "首次登录自动绑定 CN UID（${AccountProfilePolicy.maskUidForLog(cleanUid)}）→「${targetAccount.displayName}」"
+                                    val okMsg = "首次登录自动绑定 CN UID（${cleanUid}）→「${targetAccount.displayName}」"
                                     RunLog.record(RunLog.Kind.TASK, text = "✅ $okMsg")
                                     onStatus(okMsg)
                                     return SwitchResult.Success(okMsg, taps, cleanUid)
@@ -121,7 +121,7 @@ object AccountSwitcher {
 
                         // 选完号登录后核对出明显不匹配：防误操作，直接中止
                         pickedFromList && outcome == UidVerifyOutcome.MISMATCH -> {
-                            val err = "切号后 UID 核对不匹配（目标 ${AccountProfilePolicy.maskUidForLog(targetAccount.cnUid)}，实际 ${AccountProfilePolicy.maskUidForLog(uid.orEmpty())}），已安全阻断"
+                            val err = "切号后 UID 核对不匹配，已停止\n绑定 UID：${targetAccount.cnUid}\n识别 UID：${uid.orEmpty()}"
                             RunLog.record(RunLog.Kind.SYS, text = "❌ $err")
                             return SwitchResult.Failed(err, taps)
                         }

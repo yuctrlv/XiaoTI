@@ -58,6 +58,9 @@ object AutomationRunner {
     private const val AFTER_ACT_MS = 550L
 
     data class State(
+        val progress: RunProgress = RunProgress(),
+        val interrupted: Boolean = false,
+        val stopped: Boolean = false,
         val running: Boolean = false,
         val packageName: String = "",
         val taskId: String = "",
@@ -105,7 +108,6 @@ object AutomationRunner {
     @Volatile private var retryCap: Int = 3
     @Volatile private var loopForeverFlag: Boolean = false
     @Volatile private var unattendedRunFlag: Boolean = false
-    @Volatile private var lastScheduledByCountdownMs: Long = 0L
     @Volatile private var pausedFlag: Boolean = false
     @Volatile private var resumeRequested: Boolean = false
     @Volatile private var skipRequested: Boolean = false
@@ -296,7 +298,6 @@ object AutomationRunner {
         this.retryCap = retryCap.coerceIn(1, 10)
         this.loopForeverFlag = loopForever
         this.unattendedRunFlag = unattended
-        this.lastScheduledByCountdownMs = 0L
         this.lastStartArgs = StartArgs(profile.packageName, this.timeoutSec, this.retryCap)
         pausedFlag = false
         resumeRequested = false
@@ -334,6 +335,7 @@ object AutomationRunner {
                     paused = false,
                     needsUser = false,
                     pauseReason = PauseReason.NONE,
+                    interrupted = true,
                     detail = "出错了：${t.message}",
                 )
             }
@@ -409,7 +411,8 @@ object AutomationRunner {
                 paused = false,
                 needsUser = false,
                 pauseReason = PauseReason.NONE,
-                detail = "手动停了",
+                stopped = true,
+                detail = "已手动停止",
             )
         }
         restoreTargetAppAudio()
@@ -417,12 +420,15 @@ object AutomationRunner {
 
     fun isRunning(): Boolean = job?.isActive == true
 
-    /** 本轮运行是否已通过 OCR 倒计时精准预约了下一轮（>0 时返回预约时间戳，避免定时服务用固定间隔覆盖） */
-    fun countdownScheduledTriggerMs(): Long = lastScheduledByCountdownMs
 
     fun reset() {
         stop()
         _state.value = State()
+    }
+
+    private fun showAction(label: String) {
+        val current = _state.value
+        _state.value = current.copy(progress = current.progress.copy(action = label))
     }
 
     private suspend fun CoroutineScope.runAll() {
@@ -443,6 +449,7 @@ object AutomationRunner {
                 appContext?.let { ProgressStore.clear(it, profile.packageName) }
                 _state.value = _state.value.copy(
                     round = round,
+                    progress = RunProgress(), stepName = "",
                     detail = "🔁 开始第 $round 轮自动执行…",
                 )
                 RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName, text = "🔁 开始第 $round 轮自动执行")
@@ -455,12 +462,23 @@ object AutomationRunner {
                 for ((accIdx, acc) in multiAccounts.withIndex()) {
                     if (!isActive) return
                     val prefix = "账号 ${accIdx + 1}/${multiAccounts.size}「${acc.displayName}」"
+                    _state.value = _state.value.copy(
+                        progress = RunProgress(
+                            account = "${acc.displayName} · ${accIdx + 1}/${multiAccounts.size}",
+                            stage = "切换账号", action = "正在确认登录状态",
+                        ),
+                        stepName = "", stepIndex = -1, totalSteps = 0, stepRuleId = "",
+                        detail = "$prefix · 正在确认登录状态",
+                    )
                     val switchRes = AccountSwitcher.ensureLoggedIn(
                         context = ctx,
                         targetAccount = acc,
                         isCancelled = { !isActive },
                         onStatus = { msg ->
-                            _state.value = _state.value.copy(detail = "$prefix · $msg")
+                            _state.value = _state.value.copy(
+                                detail = "$prefix · $msg",
+                                progress = _state.value.progress.copy(action = msg),
+                            )
                         },
                     )
                     when (switchRes) {
@@ -536,16 +554,9 @@ object AutomationRunner {
             val candidateNextMs = AccountProfilePolicy.nextAlarmMs(finishes, System.currentTimeMillis())
             if (candidateNextMs > 0L) {
                 appContext?.let { ctx ->
-                    val settings = AppSettings.load(ctx)
-                    val nextAt = HarvestScheduler.applyQuietHoursIfNeeded(
-                        targetMs = candidateNextMs,
-                        quietEnabled = settings.quietHoursEnabled,
-                        quietStartHour = settings.quietStartHour,
-                        quietEndHour = settings.quietEndHour,
-                    )
-                    lastScheduledByCountdownMs = HarvestScheduler.scheduleAtExactMs(
+                    HarvestScheduler.scheduleAtExactMs(
                         ctx,
-                        nextAt,
+                        candidateNextMs,
                         source = if (multiMode) "多号最早倒计时" else "识别最短倒计时",
                     )
                 }
@@ -563,6 +574,7 @@ object AutomationRunner {
         _state.value = _state.value.copy(
             running = false,
             finished = succeeded,
+            interrupted = !succeeded,
             incompleteCrafts = craftFailures.size,
             paused = false,
             needsUser = false,
@@ -580,14 +592,14 @@ object AutomationRunner {
         // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
         if (succeeded) {
             val endSettings = appContext?.let { AppSettings.load(it) }
-            if (endSettings != null && (endSettings.closeSessionOnSuccess ||
-                    (!unattendedRunFlag && endSettings.autoCloseDisplayOnFinish))) {
-                if (endSettings.closeSessionOnSuccess || endSettings.panel == AppSettings.Panel.OVERLAY) {
+            if (endSettings != null && endSettings.completion != AppSettings.Completion.KEEP) {
+                val exit = endSettings.completion == AppSettings.Completion.EXIT
+                if (exit || endSettings.panel == AppSettings.Panel.OVERLAY) {
                     com.xiaoti.auto.ui.OverlayPanel.hide()
                 }
                 val pkg = profileRef.packageName
                 runCatching {
-                    if ((endSettings.closeSessionOnSuccess || endSettings.killOnClose) && pkg.isNotBlank()) {
+                    if (exit && pkg.isNotBlank()) {
                         VirtualScreenClient.destroyDisplayAndStop(pkg)
                     } else {
                         VirtualScreenClient.destroyDisplay()
@@ -643,6 +655,9 @@ object AutomationRunner {
             selectedCraftByStation = selectedCraft,
         )
         if (stages.isEmpty()) return 0
+        val stationByRule = task.rules.associate { it.id to it.bindStation }
+        val stationOrder = stages.flatMap { it.ruleIds }.mapNotNull { stationByRule[it] }
+            .filter { it.isNotBlank() }.distinct()
         var totalTaps = 0
         for (stage in stages) {
             if (!isActive || fatalStopDetail.isNotBlank()) break
@@ -651,6 +666,13 @@ object AutomationRunner {
             val (curSelectedCraft, curFallbackCraft) = resolveEffectiveCraftMaps(latestSettings)
             val stageSteps = resolveStageSteps(task, stage.ruleIds, curSelectedCraft)
             if (stageSteps.isEmpty()) continue
+            val stationId = stageSteps.firstOrNull { it.bindStation.isNotBlank() }?.bindStation.orEmpty()
+            val stageLabel = latestSettings.dfmStations.find { it.id == stationId }?.name ?: stage.stageName
+            _state.value = _state.value.copy(
+                progress = _state.value.progress.atStage(stageLabel, stationId, stationOrder),
+                stepName = "", stepRuleId = "", stepIndex = -1, totalSteps = stageSteps.size,
+                detail = "正在进入${stageLabel.ifBlank { task.name }}",
+            )
             stageBreakRequested = false
             totalTaps += runStage(
                 initialProfile = profile,
@@ -959,6 +981,12 @@ object AutomationRunner {
             }
 
             val step = steps[index]
+            if (_state.value.stepName != step.displayName || _state.value.progress.action.isNotEmpty()) {
+                _state.value = _state.value.copy(
+                    stepName = step.displayName, stepRuleId = step.id, stepIndex = index,
+                    progress = _state.value.progress.copy(action = ""),
+                )
+            }
             val stepIds = steps.map { it.id }
             val loopSpecs = task.loops.map {
                 RunnerPolicy.LoopSpec(it.id, it.startRuleId, it.endRuleId, it.times, it.untilRuleId)
@@ -1052,6 +1080,7 @@ object AutomationRunner {
                 val intrHit = snap.hits.firstOrNull { h -> interruptRules.any { it.id == h.rule.id } }
                 if (intrHit != null) {
                     val intrRule = intrHit.rule
+                    showAction("处理" + intrRule.displayName.removePrefix("全局拦截："))
                     // 阻断型提醒（未登录 / 满仓 / 安全验证）：按手动 vs 定时无人值守分流处理，绝不循环刷屏
                     if (intrRule.act == RuleAct.NOTIFY) {
                         val msg = intrRule.notifyText.ifBlank { "全局拦截命中「${intrRule.displayName}」，需要处理" }
@@ -1147,6 +1176,7 @@ object AutomationRunner {
             } else null
             if (eventPopup.confirm(popupTarget?.first, snap.text) && popupTarget != null &&
                 isActive && !pausedFlag) {
+                showAction("关闭活动弹窗")
                 val (point, size) = popupTarget
                 val closed = VirtualScreenClient.tap(point.x.toFloat() / size.first, point.y.toFloat() / size.second)
                 if (closed) taps++
@@ -1383,6 +1413,7 @@ object AutomationRunner {
                     if (now - loadingGraceStartedAt < 300_000L) {
                         waitStartedAt = now
                         _state.value = _state.value.copy(
+                            progress = _state.value.progress.copy(action = "等待游戏加载"),
                             detail = "游戏正在检查扩展资源/加载中，耐心等待（已等 ${(now - loadingGraceStartedAt) / 1000}s）…",
                         )
                     }
@@ -1953,7 +1984,7 @@ object AutomationRunner {
 
     private suspend fun actOn(hit: RuleScore, currentJpeg: ByteArray? = null): Boolean {
         val rule = hit.rule
-        // 安全演练模式铁闸：拦截一切购买/补齐/生产点击，0 哈夫币消耗、0 冷却占用，安全返回总览继续演练下一台
+        // 兼容旧版演练开关，领取操作不在拦截范围内。
         val isDryRun = appContext?.let { AppSettings.load(it).dryRunMode } == true
         if (isDryRun) {
             val isSpendOrProduce = rule.id.startsWith("rule_buy_") ||
@@ -1965,7 +1996,7 @@ object AutomationRunner {
                 rule.targetText.contains("购买") ||
                 rule.targetText.contains("生产")
             if (isSpendOrProduce) {
-                val msg = "🧪 安全演练模式：已拦截「${rule.displayName}」（不花哈夫币/不占制造冷却），安全返回总览"
+                val msg = "旧版演练已拦截「${rule.displayName}」，返回总览"
                 Log.i(TAG, msg)
                 RunLog.record(RunLog.Kind.TASK, ruleId = rule.id, score = hit.score, text = msg)
                 if (rule.bindStation.isNotBlank()) {
@@ -2734,6 +2765,7 @@ object AutomationRunner {
     ): Boolean {
         var previous = firstTarget
         val wanted = rule.targetText.trim()
+        if (wanted.isNotBlank()) showAction("核对物品 · $wanted")
         if (wanted.isBlank()) return true
         for (attempt in 0..2) {
             delay(380)

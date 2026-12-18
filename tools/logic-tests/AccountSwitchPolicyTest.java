@@ -289,9 +289,8 @@ public class AccountSwitchPolicyTest {
         check("time spent switching accounts does not shift the alarm",
             M.nextAlarmMs(Arrays.asList(now + 900_000L), now + 600_000L) == now + 1_020_000L);
 
-        check("masking hides middle digits of QQ and CN UID for safe logs",
-            "100****01".equals(M.maskQqForLog("100010001"))
-                && "1111****5555".equals(M.maskUidForLog("11112222333344445555")));
+        check("QQ masking remains separate from UID display",
+            "100****01".equals(M.maskQqForLog("100010001")));
 
         System.out.println("\nALL " + passed + " ACCOUNT SWITCH POLICY TESTS PASSED.");
     }
