@@ -56,6 +56,10 @@ public class RunnerPolicyTest {
         check("actual scope title",matcher.craftScore("灵眼3/7弹道计算狙击镜","必灵眼3/7弹道计算狙击鏡")>=.72f);
         check("actual repair kit",matcher.craftScore("精密头盔维修包","今精密头盔维修包")>=.72f);
 
+        check("frozen account blocks automatic confirmation", P.accountBlocked("你的账号 已被冻结"));
+        check("observation period stops automation", P.accountBlocked("当前账号处于观察期"));
+        check("unfreeze notice is not a penalty", !P.accountBlocked("账号已解除冻结"));
+        check("normal announcement", !P.accountBlocked("活动期间请遵守游戏规则"));
         // ── 1. Timeout policy ──
         check("timeout=0 never times out even after 10 hours",
             !P.isTimedOut(0L, 36_000_000L, 0));

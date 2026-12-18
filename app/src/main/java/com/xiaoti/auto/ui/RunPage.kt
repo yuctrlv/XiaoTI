@@ -466,7 +466,7 @@ fun RunPage(
                             modifier = Modifier.weight(1.35f),
                             onClick = { AutomationRunner.resume() },
                         )
-                        LspButton(
+                        if (!auto.needsUser) LspButton(
                             text = "跳过此步",
                             kind = LspButtonKind.OUTLINED,
                             height = 42.dp,

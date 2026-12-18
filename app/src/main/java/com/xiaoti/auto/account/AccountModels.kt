@@ -98,6 +98,12 @@ enum class UidVerifyOutcome {
 
 /** 多号管理与录制相关的纯逻辑规则 */
 object AccountProfilePolicy {
+    /** 未建立任何计时的账号首次检查。停用全部制造台的账号不参与。 */
+    fun dueForInspection(enabledFinishTimes: List<Long>, now: Long): Boolean =
+        enabledFinishTimes.isNotEmpty() && (enabledFinishTimes.none { it > 0 } ||
+            enabledFinishTimes.any { it in 1L..now })
+
+
     fun nextAlarmMs(finishTimes: List<Long>, now: Long): Long =
         finishTimes.filter { it > now }.minOrNull()?.plus(120_000L) ?: 0L
 

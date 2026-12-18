@@ -38,6 +38,16 @@ public class AccountSwitchPolicyTest {
 
     public static void main(String[] args) {
         AccountSwitchPolicy P = AccountSwitchPolicy.INSTANCE;
+        OcrBox overview = box("特勤处",.01f,.02f,.13f,.09f);
+        OcrBox tech = box("技术中心",.1f,.3f,.2f,.4f);
+        OcrBox armor = box("防具台",.3f,.6f,.44f,.7f);
+        OcrBox upgrade = box("升级制造",.01f,.14f,.12f,.20f);
+        check("confirmed overview has return target", P.classifyScreen(Arrays.asList(overview, tech, armor, upgrade))
+                .target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) != null);
+        check("isolated header never produces a tap", P.classifyScreen(List.of(overview))
+                .target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) == null);
+        check("confirm dialog blocks navigation", P.classifyScreen(Arrays.asList(overview, tech, armor, upgrade,
+                box("确认",.4f,.5f,.5f,.6f))).target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) == null);
         OcrBox play = box("前往游玩ト", .02f, .84f, .2f, .94f);
         check("mode chooser can advance to lobby", P.classifyScreen(Arrays.asList(
             box("烽火地带", .01f,.1f,.2f,.2f), play, box("全面战场", .4f,.8f,.6f,.9f)
@@ -324,8 +334,8 @@ public class AccountSwitchPolicyTest {
             new MultiAccountConfig(true,"missing",profiles).viewedAccount("") == oldAcc);
         check("switch off shows single-account settings",
             new MultiAccountConfig(false,"",profiles).viewedAccount(oldAcc.getId()) == null);
-        check("one enabled account follows single-account runner",
-            new MultiAccountConfig(true,"",Arrays.asList(oldAcc,disabledEarlier)).getRotationAccounts().isEmpty());
+        check("one enabled account still requires login verification",
+            new MultiAccountConfig(true,"",Arrays.asList(oldAcc,disabledEarlier)).getRotationAccounts().equals(Collections.singletonList(oldAcc)));
         long now = 36_000_000L;
         check("overdue and unknown stations cannot hide the next future alarm",
             M.nextAlarmMs(Arrays.asList(0L, now - 300_000L, now + 1_800_000L, now + 900_000L), now)

@@ -9,6 +9,14 @@ package com.xiaoti.auto.automation
 object RunnerPolicy {
 
     /** 暂停/挂起原因：让首页和悬浮窗都知道为什么停了，并始终提供明确的恢复出口 */
+    /** 兼容旧规则包，不允许自动确认账号限制。 */
+    fun accountBlocked(text: String): Boolean {
+        val compact = text.filterNot { it.isWhitespace() }
+        if (listOf("已解除", "解除冻结", "未被冻结", "未被封禁", "未处于观察期", "解除封禁").any { it in compact }) return false
+        return listOf("账号已被冻结", "账号已冻结", "账号被冻结", "账号已被封禁", "账号已封禁",
+            "账号被封禁", "账号处于观察期", "账号进入观察期", "账号已被封停").any { it in compact }
+    }
+
     enum class PauseReason {
         NONE,
         MANUAL,        // 用户手动点了「暂停接管」
@@ -612,7 +620,7 @@ object RunnerPolicy {
      */
     fun isGameLoadingText(ocrText: String): Boolean {
         if (ocrText.isBlank()) return false
-        val lower = ocrText.lowercase()
+        val lower = ocrText.lowercase().filterNot { it.isWhitespace() }
         val keywords = listOf(
             "正在检查扩展资源",
             "检查扩展资源",
@@ -620,6 +628,10 @@ object RunnerPolicy {
             "正在更新",
             "检查更新",
             "正在加载",
+            "加载中",
+            "加载资源",
+            "正在登陆",
+            "正在登录",
             "资源加载",
             "正在连接",
             "着色器",

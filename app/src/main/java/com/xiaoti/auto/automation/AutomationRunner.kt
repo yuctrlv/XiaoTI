@@ -110,7 +110,10 @@ object AutomationRunner {
     @Volatile private var timeoutSec: Int = AppSettings.DEFAULT_FRAME_TIMEOUT
     @Volatile private var retryCap: Int = 3
     @Volatile private var loopForeverFlag: Boolean = false
-    @Volatile private var unattendedRunFlag: Boolean = false
+    @Volatile private var incidentId = 0L
+    private var incidentTimer: Job? = null
+    private var incidentContext: Context? = null
+    @Volatile private var cleaningUp = false
     @Volatile private var pausedFlag: Boolean = false
     @Volatile private var resumeRequested: Boolean = false
     @Volatile private var skipRequested: Boolean = false
@@ -119,7 +122,7 @@ object AutomationRunner {
     private val ownScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     fun pause() {
-        if (!isRunning()) return
+        if (!isRunning() || _state.value.needsUser) return
         pausedFlag = true
         _state.value = _state.value.copy(
             paused = true,
@@ -134,10 +137,61 @@ object AutomationRunner {
      * - 若停在「仅提醒并等待」（NOTIFY_WAIT），说明用户已处理完，直接推进到下一步；
      * - 若因超时 / 点不到 / 手动暂停而挂起，清零超时计时并原地恢复自动识别。
      */
+    @Synchronized
+    private fun clearIncident() {
+        incidentTimer?.cancel()
+        incidentTimer = null
+        incidentId = 0
+        incidentContext?.let { AlertNotifier.clear(it) }
+        incidentContext = null
+    }
+
+    @Synchronized
+    private fun armIncident(ctx: Context, detail: String) {
+        clearIncident()
+        val id = android.os.SystemClock.elapsedRealtimeNanos()
+        incidentId = id
+        incidentContext = ctx
+        val displayId = VirtualScreenClient.state.value.displayId
+        val pkg = _state.value.packageName
+        val summary = detail.replace(Regex("[0-9]{6,}"), "***").take(100)
+        AlertNotifier.notify(ctx, "incident", "任务已暂停", "$summary。3 分钟无人处理将关闭副屏和游戏", 0, id)
+        incidentTimer = ownScope.launch(Dispatchers.IO) {
+            delay(180_000L)
+            synchronized(AutomationRunner) {
+                if (incidentId != id || !_state.value.needsUser) return@launch
+                cleaningUp = true
+                incidentTimer = null
+                stop()
+            }
+            try {
+                if (displayId > 0 && VirtualScreenClient.state.value.displayId == displayId) {
+                    if (pkg.isNotBlank() && !VirtualScreenClient.isPackageRunningOnMain(pkg))
+                        VirtualScreenClient.destroyDisplayAndStop(pkg)
+                    else VirtualScreenClient.destroyDisplay()
+                }
+                com.xiaoti.auto.ui.OverlayPanel.hide()
+                val reason = "异常暂停 3 分钟无人处理，任务已结束"
+                RunLog.record(RunLog.Kind.SYS, text = reason)
+                _state.value = _state.value.copy(detail = reason)
+            } finally {
+                cleaningUp = false
+            }
+        }
+    }
+
+    @Synchronized
+    fun handleIncident(id: Long, retry: Boolean) {
+        if (id == 0L || id != incidentId || !_state.value.needsUser) return
+        if (retry) resume() else stop()
+    }
+
+    @Synchronized
     fun resume() {
-        if (!isRunning()) return
+        if (!isRunning() || !_state.value.paused) return
+        clearIncident()
         val cur = _state.value
-        val action = RunnerPolicy.resolveResumeAction(cur.pauseReason)
+        val action = if (cur.needsUser) RunnerPolicy.ResumeAction.RETRY_CURRENT_STEP else RunnerPolicy.resolveResumeAction(cur.pauseReason)
         if (action == RunnerPolicy.ResumeAction.ADVANCE_NEXT_STEP) {
             skipRequested = true
         } else {
@@ -160,7 +214,7 @@ object AutomationRunner {
 
     /** 跳过当前卡住的步骤，直接进入下一步继续自动执行 */
     fun skipCurrentStep() {
-        if (!isRunning()) return
+        if (!isRunning() || _state.value.needsUser) return
         val cur = _state.value
         skipRequested = true
         pausedFlag = false
@@ -284,6 +338,8 @@ object AutomationRunner {
         val ctx = context.applicationContext
         val target = AccountStore.reload(ctx).findById(accountId) ?: return
         val pkg = profile.packageName
+        pausedFlag = false
+        resumeRequested = false
         val initial = State(
             running = true, packageName = pkg, taskId = SWITCH_ONLY,
             progress = RunProgress(account = target.displayName, stage = "切换账号", action = "准备副屏"),
@@ -305,16 +361,12 @@ object AutomationRunner {
                 check(VirtualScreenClient.state.value.displayId > 0) { "副屏未就绪" }
                 check(VirtualScreenClient.launchPackage(pkg)) { "游戏启动失败" }
                 delay(700)
-                val result = AccountSwitcher.ensureLoggedIn(ctx, target, { !isActive }) { msg ->
+                val result = loginWithRecovery(ctx, target, { !isActive }) { msg ->
                     if (isActive) _state.value = initial.copy(detail = msg, progress = initial.progress.copy(action = msg))
                 }
                 if (!isActive) return@launch
-                val detail = when (result) {
-                    is AccountSwitcher.SwitchResult.Success -> "已核对「${target.displayName}」，未执行制造"
-                    is AccountSwitcher.SwitchResult.Failed -> result.reason
-                }
-                val ok = result is AccountSwitcher.SwitchResult.Success
-                _state.value = initial.copy(running = false, finished = ok, interrupted = !ok, detail = detail)
+                val detail = "已核对「${target.displayName}」，未执行制造"
+                _state.value = initial.copy(running = false, finished = true, detail = detail, tapCount = result.taps)
                 RunLog.record(RunLog.Kind.TASK, text = detail)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -325,6 +377,30 @@ object AutomationRunner {
                 RunLog.record(RunLog.Kind.SYS, text = detail)
             }
         }
+    }
+
+    private suspend fun loginWithRecovery(
+        context: Context,
+        targetAccount: com.xiaoti.auto.account.AccountProfile,
+        isCancelled: () -> Boolean,
+        onStatus: (String) -> Unit,
+    ): AccountSwitcher.SwitchResult.Success {
+        while (!isCancelled()) {
+            val result = AccountSwitcher.ensureLoggedIn(context, targetAccount, isCancelled, onStatus)
+            val reason = when (result) {
+                is AccountSwitcher.SwitchResult.Success -> return result
+                is AccountSwitcher.SwitchResult.Failed -> result.reason
+            }
+            if (isCancelled()) break
+            val msg = "切换到「${targetAccount.displayName}」失败 · $reason"
+            RunLog.record(RunLog.Kind.TASK, text = msg)
+            pausedFlag = true
+            _state.value = _state.value.copy(detail = msg, needsUser = true, paused = true, pauseReason = PauseReason.TIMEOUT)
+            armIncident(context, msg)
+            while (pausedFlag && !isCancelled()) delay(200)
+            resumeRequested = false
+        }
+        throw kotlinx.coroutines.CancellationException("已停止切号")
     }
 
     const val SWITCH_ONLY = "manual_account_switch"
@@ -338,22 +414,21 @@ object AutomationRunner {
         retryCap: Int = 3,
         loopForever: Boolean = false,
         clearSavedProgress: Boolean = false,
-        unattended: Boolean = false,
-    ) {
-        if (job?.isActive == true) {
+        prepareDisplay: (suspend () -> Unit)? = null,
+    ): Job? {
+        if (isRunning() || com.xiaoti.auto.account.AccountRecorder.isRunning()) {
             Log.w(TAG, "已经在跑了")
-            return
+            return null
         }
         if (profile.tasks.none { it.enabled && it.stepCount > 0 }) {
             _state.value = State(detail = "没有能跑的任务，先去步骤页加几步")
-            return
+            return null
         }
         profileRef = profile
         appContext = context?.applicationContext
         this.timeoutSec = if (timeoutSec <= 0) 0 else timeoutSec.coerceIn(5, 300)
         this.retryCap = retryCap.coerceIn(1, 10)
         this.loopForeverFlag = loopForever
-        this.unattendedRunFlag = unattended
         this.lastStartArgs = StartArgs(profile.packageName, this.timeoutSec, this.retryCap)
         pausedFlag = false
         resumeRequested = false
@@ -382,6 +457,7 @@ object AutomationRunner {
         job = ownScope.launch {
             try {
                 ErrorSnapshotStore.reset()
+                prepareDisplay?.invoke()
                 runAll()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 RunLog.finishRound("已停止")
@@ -403,7 +479,14 @@ object AutomationRunner {
             ErrorSnapshotStore.reset()
             restoreTargetAppAudio()
         }
+        return job
     }
+
+    @Synchronized
+    fun stopIfOwner(owner: Job) {
+        if (job === owner && owner.isActive) stop()
+    }
+
 
     @Volatile
     private var mutedTargetPkg: String = ""
@@ -458,7 +541,9 @@ object AutomationRunner {
         }
     }
 
+    @Synchronized
     fun stop() {
+        clearIncident()
         pausedFlag = false
         resumeRequested = false
         skipRequested = false
@@ -478,7 +563,7 @@ object AutomationRunner {
         restoreTargetAppAudio()
     }
 
-    fun isRunning(): Boolean = job?.isActive == true
+    fun isRunning(): Boolean = cleaningUp || job?.isActive == true
 
 
     fun reset() {
@@ -504,7 +589,7 @@ object AutomationRunner {
         }
         val multiAccounts = multiCfg?.rotationAccounts.orEmpty()
         val multiMode = multiAccounts.isNotEmpty()
-        var failedSwitches = 0
+        var executed = 0
         do {
             if (!isActive) return
             val profile = profileRef
@@ -525,13 +610,21 @@ object AutomationRunner {
 
             if (multiMode) {
                 val ctx = appContext!!
-                var switchedOkCount = 0
-                for ((accIdx, acc) in multiAccounts.withIndex()) {
+                val now = System.currentTimeMillis()
+                val due = multiAccounts.filter { account ->
+                    val times = AccountStore.loadAccountStations(ctx, account.id).filter { it.enabled }.map { it.finishAtMs }
+                    AccountProfilePolicy.dueForInspection(times, now)
+                }
+                if (due.isEmpty()) {
+                    RunLog.record(RunLog.Kind.TASK, text = "没有到期或待检查的账号")
+                    break
+                }
+                for ((accIdx, acc) in due.withIndex()) {
                     if (!isActive) return
-                    val prefix = "账号 ${accIdx + 1}/${multiAccounts.size}「${acc.displayName}」"
+                    val prefix = "账号 ${accIdx + 1}/${due.size}「${acc.displayName}」"
                     _state.value = _state.value.copy(
                         progress = RunProgress(
-                            account = "${acc.displayName} · ${accIdx + 1}/${multiAccounts.size}",
+                            account = "${acc.displayName} · ${accIdx + 1}/${due.size}",
                             stage = "切换账号", action = "正在确认登录状态",
                         ),
                         stepName = "", stepIndex = -1, totalSteps = 0, stepRuleId = "",
@@ -539,7 +632,7 @@ object AutomationRunner {
                     )
                     ErrorSnapshotStore.reset()
                     RunLog.locate("$prefix · 切换账号")
-                    val switchRes = AccountSwitcher.ensureLoggedIn(
+                    val switchRes = loginWithRecovery(
                         context = ctx,
                         targetAccount = acc,
                         isCancelled = { !isActive },
@@ -551,54 +644,30 @@ object AutomationRunner {
                             )
                         },
                     )
-                    when (switchRes) {
-                        is AccountSwitcher.SwitchResult.Success -> {
-                            taps += switchRes.taps
-                            switchedOkCount++
-                            ProgressStore.clear(ctx, profile.packageName)
-                            levelsSyncedThisRun = false
-                            val before = craftFailures.size
-                            kotlinx.coroutines.withContext(stationAccount.asContextElement(acc.id)) {
-                                for ((i, task) in tasks.withIndex()) {
-                                    taps += runTask(profile, task, i, tasks.size, history, round)
-                                    if (!isActive || fatalStopDetail.isNotBlank()) break
-                                }
-                            }
-                            if (!isActive) return
-                            if (fatalStopDetail.isNotBlank()) break
-                            if (craftFailures.size > before) {
-                                RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName,
-                                    text = "$prefix 部分完成，未续造：${craftFailures.drop(before).joinToString()}")
-                                continue
-                            }
-                            AccountStore.markAccountRunCompleted(ctx, acc.id)
-                            RunLog.record(
-                                RunLog.Kind.TASK,
-                                taskId = profile.packageName,
-                                text = "✅ $prefix 本轮完成",
-                            )
-                        }
-
-                        is AccountSwitcher.SwitchResult.Failed -> {
-                            if (multiAccounts.size == 1) {
-                                fatalStopDetail = "$prefix 切号失败 · ${switchRes.reason}"
-                                RunLog.record(RunLog.Kind.TASK, text = fatalStopDetail)
-                                break
-                            }
-                            failedSwitches++
-                            RunLog.record(RunLog.Kind.TASK, text = "切号失败 · ${switchRes.reason}")
-                            taps += switchRes.taps
-                            RunLog.record(
-                                RunLog.Kind.SYS,
-                                taskId = profile.packageName,
-                                text = "⚠️ $prefix 切号失败（${switchRes.reason}），跳过继续下一账号",
-                            )
-                            _state.value = _state.value.copy(detail = "$prefix 切号失败，继续下一账号…")
+                    taps += switchRes.taps
+                    executed++
+                    ProgressStore.clear(ctx, profile.packageName)
+                    levelsSyncedThisRun = false
+                    val before = craftFailures.size
+                    kotlinx.coroutines.withContext(stationAccount.asContextElement(acc.id)) {
+                        for ((i, task) in tasks.withIndex()) {
+                            taps += runTask(profile, task, i, tasks.size, history, round)
+                            if (!isActive || fatalStopDetail.isNotBlank()) break
                         }
                     }
-                }
-                if (switchedOkCount == 0 && fatalStopDetail.isBlank()) {
-                    fatalStopDetail = "多号轮换全部账号切号失败，请检查副屏 QQ 登录态与日志"
+                    if (!isActive) return
+                    if (fatalStopDetail.isNotBlank()) break
+                    if (craftFailures.size > before) {
+                        RunLog.record(RunLog.Kind.TASK, taskId = profile.packageName,
+                            text = "$prefix 部分完成，未续造：${craftFailures.drop(before).joinToString()}")
+                        continue
+                    }
+                    AccountStore.markAccountRunCompleted(ctx, acc.id)
+                    RunLog.record(
+                        RunLog.Kind.TASK,
+                        taskId = profile.packageName,
+                        text = "✅ $prefix 本轮完成",
+                    )
                 }
             } else {
                 for ((i, task) in tasks.withIndex()) {
@@ -639,16 +708,31 @@ object AutomationRunner {
                 }
             }
             when {
-                craftFailures.isNotEmpty() -> "部分完成，未续造：${craftFailures.joinToString("、")}" +
-                    if (failedSwitches > 0) "，切号失败 $failedSwitches 次" else ""
-                failedSwitches > 0 -> "多号轮换部分失败，切号失败 $failedSwitches 次，累计点击 $taps 次"
+                craftFailures.isNotEmpty() -> "部分完成，未续造：${craftFailures.joinToString("、")}"
+                multiMode && executed == 0 -> "暂无到期任务"
                 multiAccounts.size == 1 -> "已完成「${multiAccounts.single().displayName}」的任务"
-                multiMode -> "多号轮换完成（${multiAccounts.size} 个账号），累计点击 $taps 次"
+                multiMode -> "轮换完成（已执行 $executed 次），累计点击 $taps 次"
                 round > 1 -> "共跑完 $round 轮，累计点击 $taps 次"
                 else -> "全部跑完了，点过 $taps 次"
             }
         }
-        val succeeded = fatalStopDetail.isBlank() && failedSwitches == 0 && craftFailures.isEmpty()
+        val succeeded = fatalStopDetail.isBlank() && craftFailures.isEmpty()
+        if (succeeded && multiMode && executed > 0) {
+            val ctx = requireNotNull(appContext)
+            val config = AccountStore.reload(ctx)
+            val target = config.findById(AccountStore.returnAccountId(ctx))
+            if (target != null && target.id != config.activeAccountId) {
+                RunLog.locate("切回${target.displayName}")
+                _state.value = _state.value.copy(
+                    progress = RunProgress(account = target.displayName, stage = "切换账号"),
+                    stepName = "", stepRuleId = "", stepIndex = -1, totalSteps = 0,
+                )
+                loginWithRecovery(ctx, target, { !isActive }) { msg ->
+                    showAction(msg)
+                    RunLog.record(RunLog.Kind.ACT, text = msg)
+                }
+            }
+        }
         _state.value = _state.value.copy(
             running = false,
             finished = succeeded,
@@ -668,7 +752,7 @@ object AutomationRunner {
         RunLog.finishRound(doneMsg)
 
         // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
-        if (succeeded) {
+        if (succeeded && (!multiMode || executed > 0)) {
             val endSettings = appContext?.let { AppSettings.load(it) }
             if (endSettings != null && endSettings.completion != AppSettings.Completion.KEEP) {
                 val exit = endSettings.completion == AppSettings.Completion.EXIT
@@ -886,8 +970,7 @@ object AutomationRunner {
         var blankTicks = 0
         var missingTicks = 0
         val eventPopup = EventPopup()
-        var waitStartedAt = System.currentTimeMillis()
-        var loadingGraceStartedAt = 0L
+        val window = RecognitionWindow()
         var lastFrameTaps = 0
         var lastScreenText = emptyList<String>()
         var lastStepLabel = ""
@@ -905,7 +988,7 @@ object AutomationRunner {
             text = "开始「${task.name}」共 ${steps.size} 步",
         )
 
-        if (task.precondition.isNotEmpty() && !waitPrecondition(profile, task)) {
+        while (isActive && task.precondition.isNotEmpty() && !waitPrecondition(profile, task)) {
             pauseAndAwaitUser(
                 task = task,
                 step = steps[index],
@@ -915,6 +998,7 @@ object AutomationRunner {
                 detail = "「${task.name}」前置条件 ${task.precondition.joinToString("+")} 未出现，已暂停等待确认",
                 taps = taps,
             )
+            while (isActive && pausedFlag) delay(200)
         }
 
         while (isActive) {
@@ -951,7 +1035,6 @@ object AutomationRunner {
                     blankTicks = 0
                     missingTicks = 0
                     located = true
-                    waitStartedAt = System.currentTimeMillis()
                     val jumpedStep = steps[index]
                     Log.i(TAG, "⚡ 外部同步进度至第 ${index + 1}/${steps.size} 步「${jumpedStep.displayName}」acted=$acted")
                     _state.value = _state.value.copy(
@@ -1007,7 +1090,6 @@ object AutomationRunner {
                 failedTaps = 0
                 blankTicks = 0
                 missingTicks = 0
-                waitStartedAt = System.currentTimeMillis()
                 val next = steps.getOrNull(index)
                 if (next != null) {
                     appContext?.let {
@@ -1033,15 +1115,44 @@ object AutomationRunner {
 
             // 消费「恢复当前步」指令（重设超时计时与失败计数，并在制造台阶段自动回巢导航）
             if (resumeRequested) {
+                window.reset()
                 resumeRequested = false
-                waitStartedAt = System.currentTimeMillis()
+                acted = false
                 blankTicks = 0
                 attempts = 0
                 failedTaps = 0
                 missingTicks = 0
+                val account = stationAccount.get()
+                if (account != null) {
+                    val expected = appContext?.let { AccountStore.reload(it).findById(account)?.cnUid }
+                    val confirmed = withTimeoutOrNull(15_000L) {
+                        var matches = 0
+                        var frameId = -1L
+                        while (matches < 2 && !expected.isNullOrBlank()) {
+                            val frame = VirtualScreenClient.grabNumberedFrame()
+                            if (frame != null) {
+                                try {
+                                    if (frame.first != frameId) {
+                                        frameId = frame.first
+                                        val uid = com.xiaoti.auto.account.AccountSwitchVision.recognizeCnUid(frame.second)
+                                        if (uid != null && uid != expected) return@withTimeoutOrNull false
+                                        if (uid == expected) matches++
+                                    }
+                                } finally { frame.second.recycle() }
+                            }
+                            delay(250)
+                        }
+                        matches == 2
+                    }
+                    if (confirmed != true) {
+                        pauseAndAwaitUser(task, steps[index], index, steps.size, PauseReason.TIMEOUT,
+                            "无法确认目标账号，请回到显示 UID 的游戏页面再继续", taps)
+                        continue
+                    }
+                }
                 val isStationStage = steps.any { it.bindStation.isNotBlank() }
                 if (isStationStage) {
-                    val returnedToOverview = navigateBackToBlacksiteIfNeeded(task.id)
+                    val returnedToOverview = withTimeoutOrNull(15_000L) { navigateBackToBlacksiteIfNeeded(task.id) } == true
                     if (returnedToOverview) {
                         // 回到特勤处总览页后重置本台指针，自动重新点击本台领取/进入，无需用户手动翻回！
                         index = 0
@@ -1113,7 +1224,6 @@ object AutomationRunner {
                 failedTaps = 0
                 blankTicks = 0
                 missingTicks = 0
-                waitStartedAt = System.currentTimeMillis()
                 val next = steps.getOrNull(index)
                 if (next != null) {
                     appContext?.let {
@@ -1139,6 +1249,20 @@ object AutomationRunner {
                 )
             }
 
+            window.begin("${step.id}:$index:$currentLoopRound", android.os.SystemClock.elapsedRealtime())
+            fun remaining() = window.remaining(android.os.SystemClock.elapsedRealtime(), step.stepTimeoutSec, timeoutSec)
+            fun timeoutStep() {
+                if (step.optionalStep && step.bindRole != "craft_slot") {
+                    advance("可选步骤未出现")
+                    return
+                }
+                val msg = "「${step.displayName}」识别超时（${window.limitSeconds(step.stepTimeoutSec, timeoutSec)} 秒）"
+                pauseAndAwaitUser(task, step, index, steps.size, PauseReason.TIMEOUT, msg, taps)
+            }
+            if (remaining() == 0L) {
+                timeoutStep()
+                continue
+            }
             val jpeg = VirtualScreenClient.grabFrameForOcr(90)
             if (jpeg == null) {
                 RunLog.record(RunLog.Kind.FRAME, taskId = task.id, text = "这一帧没抓到")
@@ -1155,7 +1279,15 @@ object AutomationRunner {
                 if (untilRule != null) add(untilRule)
                 addAll(interruptRules)
             }
-            val snap = Analyzer.analyze(jpeg, profile, probeList, rotationIndex = rotationIndex)
+            val snap = withTimeoutOrNull(remaining()) {
+                Analyzer.analyze(jpeg, profile, probeList, rotationIndex = rotationIndex)
+            }
+            if (snap == null || remaining() == 0L) {
+                timeoutStep()
+                continue
+            }
+            window.observeLoading(RunnerPolicy.isGameLoadingText(snap.text))
+            if (pausedFlag || !isActive) continue
             if (RunLog.enabled) {
                 val screenText = snap.lines.map { it.text }
                 if (lastStepLabel.isNotBlank() && taps > lastFrameTaps) {
@@ -1171,60 +1303,37 @@ object AutomationRunner {
             ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
 
             // 全局拦截步优先检查：命中后处理完直接进入下一帧，不推进主步骤指针
+            val warning = snap.hits.firstOrNull { it.rule.id == "rule_intr_observation" }
+            if (warning != null || RunnerPolicy.accountBlocked(snap.text)) {
+                pauseAndAwaitUser(task, warning?.rule ?: step, index, steps.size, PauseReason.NOTIFY_WAIT,
+                    "检测到账号限制，请手动检查游戏提示", taps)
+                continue
+            }
             if (interruptRules.isNotEmpty()) {
                 val intrHit = snap.hits.firstOrNull { h -> interruptRules.any { it.id == h.rule.id } }
                 if (intrHit != null) {
                     val intrRule = intrHit.rule
                     showAction("处理" + intrRule.displayName.removePrefix("全局拦截："))
-                    // 阻断型提醒（未登录 / 满仓 / 安全验证）：按手动 vs 定时无人值守分流处理，绝不循环刷屏
-                    if (intrRule.act == RuleAct.NOTIFY) {
+                    // 手动和定时任务遇到阻断提示都暂停，保留现场。
+                    if (intrRule.act == RuleAct.NOTIFY || intrRule.id == "rule_intr_observation") {
                         val msg = intrRule.notifyText.ifBlank { "全局拦截命中「${intrRule.displayName}」，需要处理" }
-                        val snapPath = appContext?.let { ErrorSnapshotStore.save(it, jpeg) }.orEmpty()
                         RunLog.record(
                             RunLog.Kind.TASK,
                             taskId = task.id,
                             ruleId = intrRule.id,
                             score = intrHit.score,
-                            imagePath = snapPath,
                             text = "🛑 全局阻断拦截「${intrRule.displayName}」：$msg",
                         )
-                        appContext?.let {
-                            AlertNotifier.notify(it, key = "intr_${intrRule.id}", title = intrRule.displayName, message = msg, cooldownMs = 10_000)
-                        }
-                        if (unattendedRunFlag) {
-                            fatalStopDetail = "🛑 后台定时遇到「${intrRule.displayName}」已留图并停止"
-                            return taps
-                        } else {
-                            pauseAndAwaitUser(
-                                task = task,
-                                step = intrRule,
-                                index = index,
-                                total = steps.size,
-                                reason = PauseReason.MANUAL,
-                                detail = "全局拦截「${intrRule.displayName}」：$msg（处理完后点「继续执行」）",
-                                taps = taps,
-                            )
-                            delay(300)
-                            continue
-                        }
+                        pauseAndAwaitUser(task, intrRule, index, steps.size, PauseReason.NOTIFY_WAIT,
+                            "全局拦截「${intrRule.displayName}」：$msg", taps)
+                        delay(300)
+                        continue
                     }
 
                     val nowMs = System.currentTimeMillis()
                     val hist = interruptHits.getOrPut(intrRule.id) { mutableListOf() }
                     hist.add(nowMs)
                     if (RunnerPolicy.shouldTriggerLoopGuard(hist, nowMs, 60_000L, 5)) {
-                        if (unattendedRunFlag) {
-                            val snapPath = appContext?.let { ErrorSnapshotStore.save(it, jpeg) }.orEmpty()
-                            RunLog.record(
-                                RunLog.Kind.TASK,
-                                taskId = task.id,
-                                ruleId = intrRule.id,
-                                imagePath = snapPath,
-                                text = "🛑 拦截「${intrRule.displayName}」60秒内重复5次，后台定时熔断停止",
-                            )
-                            fatalStopDetail = "🛑 「${intrRule.displayName}」重复触发死循环，已留图停止"
-                            return taps
-                        }
                         pauseAndAwaitUser(
                             task = task,
                             step = intrRule,
@@ -1252,7 +1361,6 @@ object AutomationRunner {
                         }
                     }
                     // 消解弹窗后重置当前主步骤等待计时，避免弹窗耗时误触主步骤超时
-                    waitStartedAt = System.currentTimeMillis()
                     delay(650)
                     continue
                 }
@@ -1283,7 +1391,7 @@ object AutomationRunner {
 
             if (untilRule != null) {
                 val stopHit = snap.hits.firstOrNull { it.rule.id == untilRule.id }
-                if (stopHit != null && enclosingLoop != null) {
+                if (stopHit != null) {
                     val (lp, range) = enclosingLoop
                     RunLog.record(
                         RunLog.Kind.TASK,
@@ -1307,7 +1415,6 @@ object AutomationRunner {
                     failedTaps = 0
                     blankTicks = 0
                     missingTicks = 0
-                    waitStartedAt = System.currentTimeMillis()
                     delay(AFTER_ACT_MS)
                     continue
                 }
@@ -1353,13 +1460,12 @@ object AutomationRunner {
                         autoHomeAttempts++
                         acted = false
                         missingTicks = 0
-                        val returned = navigateBackToBlacksiteIfNeeded(task.id)
+                        val returned = withTimeoutOrNull(remaining()) { navigateBackToBlacksiteIfNeeded(task.id) } == true
                         if (returned) {
                             index = 0
                             doneRules.clear()
                             located = false
                             blankTicks = 0
-                            waitStartedAt = System.currentTimeMillis()
                             RunLog.record(
                                 RunLog.Kind.TASK,
                                 taskId = task.id,
@@ -1416,7 +1522,6 @@ object AutomationRunner {
                             failedTaps = 0
                             blankTicks = 0
                             missingTicks = 0
-                            waitStartedAt = System.currentTimeMillis()
                             located = true
                             val landed = steps[index]
                             appContext?.let {
@@ -1451,38 +1556,36 @@ object AutomationRunner {
 
                 // 支持图片模板与文字双模滑动查找：当前屏确认已在列表页（或纯图规则）且未命中目标时，1 帧立刻触发滑动查找
                 val onListScreenForScroll = rawHit != null || step.screenText.isEmpty()
-                if (step.scrollToFind && blankTicks == 1 && onListScreenForScroll) {
-                    val scrollRes = executeScrollToFindStep(
-                        step = step,
-                        profile = profile,
-                        task = task,
-                        stageName = stageName,
-                        fallbackCraft = fallbackCraft,
-                        snapLines = snap.lines,
-                        jpeg = jpeg,
-                    )
-                    when (scrollRes) {
-                        1 -> {
-                            taps++
-                            doneRules.add(step.id)
-                            index++
-                            acted = false
-                            attempts = 0
-                            blankTicks = 0
-                            missingTicks = 0
-                            waitStartedAt = System.currentTimeMillis()
+                if (window.claimSearch(step.scrollToFind, onListScreenForScroll)) {
+                    RunLog.record(RunLog.Kind.SCROLL, ruleId = step.id,
+                        text = "第 $blankTicks 帧确认列表，开始查找「${step.targetText}」")
+                    val scrollRes = withTimeoutOrNull(remaining()) {
+                        executeScrollToFindStep(step, profile, task, stageName, fallbackCraft, snap.lines, jpeg)
+                    }
+                    when {
+                        scrollRes == null -> {
+                            timeoutStep()
                             continue
                         }
-                        2 -> continue
+                        scrollRes is SearchResult.Failed -> {
+                            pauseAndAwaitUser(task, step, index, steps.size, PauseReason.TAP_FAILED, scrollRes.reason, taps)
+                            continue
+                        }
+                        scrollRes == SearchResult.SELECTED -> {
+                            taps++
+                            advance("已核对目标道具")
+                            continue
+                        }
+                        scrollRes == SearchResult.SKIPPED -> continue
                     }
                 }
 
                 // 制造台阶段兜底自愈：若连续 6 帧认不到特勤处总览或制造台列表（如误点进干员/仓库/改枪台/市场/商城等任意子页），
                 // 自动触发回巢导航退回大厅并重进特勤处，每阶段最多自愈 2 次防死循环
                 val isStationStageNow = steps.any { it.bindStation.isNotBlank() }
-                if (isStationStageNow && blankTicks == 6 && autoHomeAttempts < 2 && !RunnerPolicy.isGameLoadingText(snap.text)) {
+                if (step.bindRole != "craft_slot" && isStationStageNow && blankTicks == 6 && autoHomeAttempts < 2 && !RunnerPolicy.isGameLoadingText(snap.text)) {
                     autoHomeAttempts++
-                    val returned = navigateBackToBlacksiteIfNeeded(task.id)
+                    val returned = withTimeoutOrNull(remaining()) { navigateBackToBlacksiteIfNeeded(task.id) } == true
                     if (returned) {
                         index = 0
                         doneRules.clear()
@@ -1490,7 +1593,6 @@ object AutomationRunner {
                         located = false
                         blankTicks = 0
                         missingTicks = 0
-                        waitStartedAt = System.currentTimeMillis()
                         RunLog.record(
                             RunLog.Kind.TASK,
                             taskId = task.id,
@@ -1500,88 +1602,7 @@ object AutomationRunner {
                     }
                 }
 
-                // 真实耗时超时检查（timeoutSec == 0 表示一直等不主动超时）
-                val now = System.currentTimeMillis()
-                // 老手机加载/检查扩展资源较慢时自动延长超时等待（总上限 5 分钟防真卡死）
-                if (RunnerPolicy.isGameLoadingText(snap.text)) {
-                    if (loadingGraceStartedAt == 0L) loadingGraceStartedAt = now
-                    if (now - loadingGraceStartedAt < 300_000L) {
-                        waitStartedAt = now
-                        _state.value = _state.value.copy(
-                            progress = _state.value.progress.copy(action = "等待游戏加载"),
-                            detail = "游戏正在检查扩展资源/加载中，耐心等待（已等 ${(now - loadingGraceStartedAt) / 1000}s）…",
-                        )
-                    }
-                } else {
-                    loadingGraceStartedAt = 0L
-                }
-                val elapsedSec = ((now - waitStartedAt) / 1000L).coerceAtLeast(0L)
-                val stepLimitSec = step.stepTimeoutSec.takeIf { it > 0 } ?: timeoutSec
-                if (RunnerPolicy.isTimedOut(waitStartedAt, now, stepLimitSec)) {
-                    // 超时前最后再全量扫描一次未完成步骤，绝不冤枉用户
-                    val finalCandidates = RunnerPolicy.lookaheadCandidateIndices(index, steps.map { it.id }, doneRules, located = false)
-                    val finalHit = if (finalCandidates.isNotEmpty()) locateAmong(jpeg, profile, steps, finalCandidates) else null
-                    if (finalHit != null) {
-                        for (k in index until finalHit.first) doneRules.add(steps[k].id)
-                        index = finalHit.first
-                        acted = false
-                        attempts = 0
-                        failedTaps = 0
-                        blankTicks = 0
-                        missingTicks = 0
-                        waitStartedAt = System.currentTimeMillis()
-                        continue
-                    }
-
-                    val near = snap.top?.let {
-                        "最像「${it.rule.displayName}」${(it.score * 100).toInt()}%"
-                    } ?: "画面未匹配当前规则"
-
-                    if (step.optionalStep) {
-                        RunLog.record(
-                            RunLog.Kind.TASK,
-                            taskId = task.id,
-                            ruleId = step.id,
-                            text = "↷ 可选步骤「${step.displayName}」未出现，自动跳过",
-                        )
-                        doneRules.add(step.id)
-                        index++
-                        acted = false
-                        attempts = 0
-                        completedRepeats = 0
-                        failedTaps = 0
-                        blankTicks = 0
-                        missingTicks = 0
-                        waitStartedAt = System.currentTimeMillis()
-                        delay(200)
-                        continue
-                    }
-
-                    val snapPath = appContext?.let { ErrorSnapshotStore.save(it, jpeg) }.orEmpty()
-                    val stageTag = stageName.ifBlank { "未分组" }
-                    val errText = "❌ 未知位置报错停止 [合集:$stageTag → 步骤:${step.displayName}] · $near"
-                    RunLog.record(
-                        RunLog.Kind.TASK,
-                        taskId = task.id,
-                        ruleId = step.id,
-                        score = snap.top?.score ?: -1f,
-                        imagePath = snapPath,
-                        text = errText,
-                    )
-                    appContext?.let {
-                        AlertNotifier.notify(
-                            it,
-                            key = "err_${step.id}",
-                            title = "收菜卡在未知位置已停止",
-                            message = "卡在「$stageTag / ${step.displayName}」，点进日志页可查看现场截图",
-                            cooldownMs = 5_000,
-                        )
-                    }
-                    fatalStopDetail = "❌ 卡在「${step.displayName}」已留图停止（前往日志查看截图）"
-                    return taps
-                }
-
-                val waitBadge = if (timeoutSec <= 0) "已等 ${elapsedSec}s · 不限时" else "已等 ${elapsedSec}/${timeoutSec}s"
+                val waitBadge = "已等 ${window.elapsed(android.os.SystemClock.elapsedRealtime()) / 1000}/${window.limitSeconds(step.stepTimeoutSec, timeoutSec)}s"
                 val waitDetail = when {
                     repeatKind == RunnerPolicy.RepeatKind.INFINITE && completedRepeats > 0 ->
                         "∞ 持续监控「${step.displayName}」（已点 $completedRepeats 次 · 等再次出现，$waitBadge）"
@@ -1603,11 +1624,10 @@ object AutomationRunner {
                 continue
             }
 
-            // 命中当前步！重置等待计时
+            // 命中后仍沿用当前步骤的时限，直至真正推进。
             blankTicks = 0
             missingTicks = 0
             located = true
-            waitStartedAt = System.currentTimeMillis()
             _state.value = _state.value.copy(
                 taskId = task.id,
                 taskName = task.name,
@@ -1636,7 +1656,6 @@ object AutomationRunner {
                 }
                 taps++
                 failedTaps = 0
-                waitStartedAt = System.currentTimeMillis()
                 if (step.chain.isNotEmpty()) {
                     val chainTaps = executeChain(profile, task, step, index, steps.size, taps)
                     if (chainTaps < 0) {
@@ -1685,18 +1704,8 @@ object AutomationRunner {
                 when (step.act) {
                     RuleAct.NOTIFY -> {
                         actOn(hit, jpeg)
-                        if (unattendedRunFlag) {
-                            val snapPath = appContext?.let { ErrorSnapshotStore.save(it, jpeg) }.orEmpty()
-                            RunLog.record(
-                                RunLog.Kind.TASK,
-                                taskId = task.id,
-                                ruleId = step.id,
-                                imagePath = snapPath,
-                                text = "🛑 后台定时命中阻断提醒「${step.displayName}」，已留图并停止",
-                            )
-                            fatalStopDetail = "🛑 后台定时遇到「${step.displayName}」已留图并停止"
-                            return taps
-                        }
+                        pauseAndAwaitUser(task, step, index, steps.size, PauseReason.NOTIFY_WAIT,
+                            step.notifyText.ifBlank { step.displayName }, taps)
                         acted = true
                         delay(TICK_MS)
                         continue
@@ -1714,6 +1723,20 @@ object AutomationRunner {
                             taps++
                             failedTaps = 0
                             acted = true
+                            if (step.bindRole == "craft_slot" && step.targetText.isNotBlank()) {
+                                val verified = withTimeoutOrNull(remaining()) {
+                                    verifyAndEnsureCraftSelected(step, profile, task.id, hit.target)
+                                }
+                                if (verified == null) {
+                                    timeoutStep()
+                                    continue
+                                }
+                                if (!verified) {
+                                    pauseAndAwaitUser(task, step, index, steps.size, PauseReason.TAP_FAILED,
+                                        "「${step.targetText}」与右侧详情不符，已暂停", taps)
+                                    continue
+                                }
+                            }
                             appContext?.let {
                                 ProgressStore.save(it, ProgressStore.Progress(profile.packageName, task.id, step.id))
                             }
@@ -1729,24 +1752,8 @@ object AutomationRunner {
                                 delay(AFTER_ACT_MS)
                                 continue
                             }
-                            if (maxTries == 1) {
-                                // 铁闸：第 0 屏直接命中动态道具槽后，同样核对右侧详情标题确为目标道具，防点偏买错！
-                                if (step.bindRole == "craft_slot" && step.targetText.isNotBlank()) {
-                                    val verified = verifyAndEnsureCraftSelected(step, profile, task.id, hit.target)
-                                    if (!verified) {
-                                        craftFailures += step.targetText
-                                        val msg = "制造台「${stageName.ifBlank { step.bindStation }}」点选「${step.targetText}」后右侧核对不符，已安全返回总览防买错"
-                                        RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "🛑 $msg")
-                                        appContext?.let {
-                                            AlertNotifier.notify(it, "craft_verify_${step.bindStation}", "防买错拦截已跳过本台", msg, 5_000)
-                                        }
-                                        VirtualScreenClient.tap(0.05f, 0.08f)
-                                        delay(800)
-                                        stageBreakRequested = true
-                                        continue
-                                    }
-                                }
-                                advance("点一下就行")
+                            if (maxTries == 1 || step.bindRole == "craft_slot") {
+                                advance("已执行点击")
                                 delay(AFTER_ACT_MS)
                                 continue
                             }
@@ -1911,16 +1918,18 @@ object AutomationRunner {
                 roiRight = ca.roiRight,
                 roiBottom = ca.roiBottom,
             )
-            val deadline = System.currentTimeMillis() + ca.timeoutMs.coerceIn(1000, 20000)
+            val deadline = android.os.SystemClock.elapsedRealtime() + ca.timeoutMs.coerceIn(1000, 15000)
             var subDone = false
-            while (isActive && System.currentTimeMillis() <= deadline) {
+            while (isActive && android.os.SystemClock.elapsedRealtime() < deadline) {
                 if (pausedFlag) {
                     delay(250)
                     continue
                 }
                 val jpeg = VirtualScreenClient.grabFrameForOcr(90)
                 if (jpeg != null) {
-                    val snap = Analyzer.analyze(jpeg, profile, listOf(subRule))
+                    val snap = withTimeoutOrNull(deadline - android.os.SystemClock.elapsedRealtime()) {
+                        Analyzer.analyze(jpeg, profile, listOf(subRule))
+                    } ?: break
                     ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
                     val subHit = snap.hits.firstOrNull { it.rule.id == subRule.id }
                     if (subHit != null && (subHit.points.isNotEmpty() || ca.fixedNx >= 0f)) {
@@ -1952,7 +1961,7 @@ object AutomationRunner {
                     RunLog.Kind.ACT,
                     taskId = task.id,
                     ruleId = step.id,
-                    text = "串联 $label 超时(${ca.timeoutMs}ms)未出现，已原地暂停",
+                    text = "串联 $label 超时(${ca.timeoutMs.coerceIn(1000, 15000)}ms)未出现，已原地暂停",
                 )
                 pauseAndAwaitUser(
                     task = task,
@@ -1992,6 +2001,11 @@ object AutomationRunner {
             pauseReason = reason,
             tapCount = taps,
         )
+        appContext?.let { ctx ->
+            armIncident(ctx, detail)
+            val image = ErrorSnapshotStore.save(ctx)
+            RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "已暂停 · $detail", imagePath = image)
+        }
     }
 
     private fun pauseOnTapFailure(
@@ -2050,7 +2064,7 @@ object AutomationRunner {
             act = RuleAct.NOTHING,
             minCoverage = 1f,
         )
-        val started = System.currentTimeMillis()
+        val gateWindow = RecognitionWindow().apply { begin("gate", android.os.SystemClock.elapsedRealtime()) }
         _state.value = _state.value.copy(
             taskId = task.id,
             taskName = task.name,
@@ -2060,7 +2074,10 @@ object AutomationRunner {
         while (isActive) {
             val jpeg = VirtualScreenClient.grabFrameForOcr(90)
             if (jpeg != null) {
-                val snap = Analyzer.analyze(jpeg, profile, listOf(gate))
+                val snap = withTimeoutOrNull(gateWindow.remaining(android.os.SystemClock.elapsedRealtime(), 0, timeoutSec)) {
+                    Analyzer.analyze(jpeg, profile, listOf(gate))
+                } ?: return false
+                gateWindow.observeLoading(RunnerPolicy.isGameLoadingText(snap.text))
                 if (snap.hits.isNotEmpty()) {
                     Log.i(TAG, "前置条件齐了：${words.joinToString(" + ")}")
                     RunLog.record(RunLog.Kind.TASK, taskId = task.id, text = "前置条件齐了")
@@ -2070,7 +2087,7 @@ object AutomationRunner {
                     detail = "等前置条件：${words.joinToString(" + ")}（${snap.top?.hitWords ?: 0}/${words.size}）",
                 )
             }
-            if (RunnerPolicy.isTimedOut(started, System.currentTimeMillis(), timeoutSec)) {
+            if (gateWindow.remaining(android.os.SystemClock.elapsedRealtime(), 0, timeoutSec) == 0L) {
                 return false
             }
             delay(TICK_MS)
@@ -2623,10 +2640,13 @@ object AutomationRunner {
         }
     }
 
-    /**
-     * 执行单步滑动查找 + 分类筛选 + 备选顺延 + 点击后防买错核对铁闸。
-     * 返回值：1 = 命中点击且核对通过（推进下一步）；2 = 已触发跳过/返回（直接 continue）；0 = 未处理。
-     */
+    private sealed interface SearchResult {
+        data object SELECTED : SearchResult
+        data object SKIPPED : SearchResult
+        data object WAIT : SearchResult
+        data class Failed(val reason: String) : SearchResult
+    }
+
     private suspend fun executeScrollToFindStep(
         step: ScreenRule,
         profile: AppProfile,
@@ -2635,7 +2655,7 @@ object AutomationRunner {
         fallbackCraft: Map<String, String>,
         snapLines: List<com.xiaoti.auto.ocr.OcrEngine.Line>,
         jpeg: ByteArray,
-    ): Int {
+    ): SearchResult {
         val isCraftSlot = step.bindRole == "craft_slot" && step.bindStation.isNotBlank() && step.targetText.isNotBlank()
         var appliedCategory: String? = null
         var foundHit: RuleScore? = null
@@ -2706,47 +2726,18 @@ object AutomationRunner {
         val selectedRule = foundHit?.rule ?: step
         if (foundHit != null) {
             val tappedOk = actOn(foundHit, jpeg)
-            if (stageBreakRequested || !tappedOk) {
-                if (selectedRule.bindRole == "craft_slot") {
-                    if (!stageBreakRequested) {
-                        craftFailures += selectedRule.targetText
-                        stageBreakRequested = true
-                    }
-                    VirtualScreenClient.tap(0.05f, 0.08f)
-                    delay(800)
-                }
-                return 2
-            }
-            if (selectedRule.bindRole == "craft_slot" && selectedRule.targetText.isNotBlank()) {
-                val verified = verifyAndEnsureCraftSelected(selectedRule, profile, task.id, foundHit.target)
-                if (!verified) {
-                    craftFailures += selectedRule.targetText
-                    val msg = "制造台「${stageName.ifBlank { selectedRule.bindStation }}」点选「${selectedRule.targetText}」后右侧核对不符，已安全返回总览防买错"
-                    RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = selectedRule.id, imagePath = appContext?.let { ErrorSnapshotStore.save(it) }.orEmpty(), text = "🛑 $msg")
-                    appContext?.let {
-                        AlertNotifier.notify(it, "craft_verify_${selectedRule.bindStation}", "防买错拦截已跳过本台", msg, 5_000)
-                    }
-                    VirtualScreenClient.tap(0.05f, 0.08f)
-                    delay(800)
-                    stageBreakRequested = true
-                    return 2
-                }
+            if (stageBreakRequested) return SearchResult.SKIPPED
+            if (!tappedOk) return SearchResult.Failed("点击「${selectedRule.displayName}」未成功")
+            if (isCraftSlot && !verifyAndEnsureCraftSelected(selectedRule, profile, task.id, foundHit.target)) {
+                return SearchResult.Failed("「${selectedRule.targetText}」与右侧详情不符，已暂停")
             }
             delay(500)
-            return 1
-        } else if (step.bindRole == "craft_slot" && step.bindStation.isNotBlank()) {
-            craftFailures += step.targetText
-            val msg = "制造台「${stageName.ifBlank { step.bindStation }}」滑到底未找到目标道具「${step.targetText}」，已返回总览并跳过本台"
-            RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, imagePath = appContext?.let { ErrorSnapshotStore.save(it) }.orEmpty(), text = "↷ $msg")
-            appContext?.let {
-                AlertNotifier.notify(it, "craft_miss_${step.bindStation}", "跳过未找到的制造道具", msg, 5_000)
-            }
-            VirtualScreenClient.tap(0.05f, 0.08f)
-            delay(800)
-            stageBreakRequested = true
-            return 2
+            return SearchResult.SELECTED
         }
-        return 0
+        if (isCraftSlot) {
+            return SearchResult.Failed("「${stageName.ifBlank { step.bindStation }}」列表中未找到「${step.targetText}」")
+        }
+        return SearchResult.WAIT
     }
 
     /** 判断当前画面是否明显偏离到了特勤处之外（大厅/模式选择/特战干员等），用于阻止 acted 误判正常切页 */

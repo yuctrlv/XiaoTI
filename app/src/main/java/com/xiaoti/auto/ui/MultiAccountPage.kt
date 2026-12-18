@@ -55,6 +55,7 @@ fun MultiAccountSubPage() {
     var manualNick by remember { mutableStateOf("") }
     var showManualAdd by remember { mutableStateOf(false) }
     val runner by AutomationRunner.state.collectAsState()
+    var returnId by remember { mutableStateOf(AccountStore.returnAccountId(context)) }
     var editUid by remember { mutableStateOf<AccountProfile?>(null) }
     var deleteTarget by remember { mutableStateOf<AccountProfile?>(null) }
 
@@ -117,6 +118,24 @@ fun MultiAccountSubPage() {
                 fontSize = 11.sp,
                 color = c.onSurfaceVariant,
             )
+        }
+    }
+
+    if (cfg.enabled && cfg.accounts.isNotEmpty()) {
+        LspSectionHeader("轮换完成后登录")
+        LspCard {
+            cfg.loginTargets.forEach { account ->
+                LspSwitchRow(
+                    title = account.displayName,
+                    summary = if (returnId == account.id) "关闭后保留最后执行的账号" else "设为完成后切回的账号",
+                    checked = returnId == account.id,
+                    enabled = !runner.running && !rec.running,
+                    onCheckedChange = { on ->
+                        returnId = if (on) account.id else ""
+                        AccountStore.setReturnAccount(context, returnId)
+                    },
+                )
+            }
         }
     }
 

@@ -493,13 +493,6 @@ object OverlayPanel {
                             )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Text(display?.title ?: "小替", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.onSurface, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                if (display == null) Text("拖顶栏移动", fontSize = 9.sp, color = c.onSurfaceVariant.copy(alpha = 0.7f))
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Box(

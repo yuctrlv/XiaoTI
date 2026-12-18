@@ -336,34 +336,36 @@ class HarvestForegroundService : Service() {
             return
         }
 
-        if (!HarvestScheduler.consumeDue(ctx) || AutomationRunner.isRunning()) return
-        val cfg = VirtualDisplayConfig.load(ctx)
-        if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
-            VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
-            delay(1000)
-        }
-        VirtualScreenClient.launchPackage(profile.packageName)
-        delay(1200)
-
-        RunLog.record(RunLog.Kind.SYS, text = "定时收菜已自动在副屏启动「${profile.title}」")
-        AutomationRunner.start(
+        if (AutomationRunner.isRunning() || !HarvestScheduler.consumeDue(ctx)) return
+        // 先获得执行权，再创建副屏。超时只能停止本次调度持有的任务。
+        val scheduled = AutomationRunner.start(
             scope = scope,
             profile = profile.copy(threshold = settings.threshold),
             context = ctx,
             timeoutSec = settings.frameTimeout,
             retryCap = settings.maxRetry,
-            unattended = true,
-        )
+            prepareDisplay = {
+                val cfg = VirtualDisplayConfig.load(ctx)
+                if (!VirtualScreenClient.state.value.let { it.connected && it.displayId > 0 }) {
+                    check(VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi) > 0) { "定时创建副屏失败" }
+                    delay(1000)
+                }
+                check(VirtualScreenClient.state.value.displayId > 0 && VirtualScreenClient.launchPackage(profile.packageName)) {
+                    "定时启动游戏失败"
+                }
+                delay(1200)
+                RunLog.record(RunLog.Kind.SYS, text = "已在副屏启动「${profile.title}」")
+            },
+        ) ?: return
 
-        // 等待本次任务结束（上限 15 分钟防无限挂起）
-        val deadline = System.currentTimeMillis() + 15 * 60_000L
-        while (AutomationRunner.isRunning() && System.currentTimeMillis() < deadline) {
-            delay(2000)
-        }
-        if (AutomationRunner.isRunning()) {
-            AutomationRunner.stop()
+        val deadline = android.os.SystemClock.elapsedRealtime() + 15 * 60_000L
+        while (scheduled.isActive && android.os.SystemClock.elapsedRealtime() < deadline) delay(2000)
+        if (scheduled.isActive) {
+            if (AutomationRunner.state.value.needsUser) return
+            AutomationRunner.stopIfOwner(scheduled)
             RunLog.record(RunLog.Kind.SYS, text = "定时收菜达到 15 分钟上限，已自动停止")
         }
+        if (AutomationRunner.isRunning()) return
 
         if (!AppSettings.load(ctx).scheduleEnabled) return
 

@@ -30,6 +30,7 @@ object AlertNotifier {
         title: String,
         message: String,
         cooldownMs: Long = 10_000,
+        incidentId: Long = 0,
     ) {
         val now = System.currentTimeMillis()
         val prev = lastAt[key] ?: 0L
@@ -55,6 +56,19 @@ object AlertNotifier {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(pi)
+            .apply {
+                if (incidentId != 0L) {
+                    fun action(retry: Boolean): PendingIntent {
+                        val i = android.content.Intent(context, IncidentReceiver::class.java)
+                            .putExtra("incident", incidentId).putExtra("retry", retry)
+                        return PendingIntent.getBroadcast(context, if (retry) 401 else 402, i,
+                            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                    }
+                    addAction(0, "查看现场", pi)
+                    addAction(0, "继续执行", action(true))
+                    addAction(0, "结束任务", action(false))
+                }
+            }
             .build()
 
         // 能不能发通知：Android 13 起要 POST_NOTIFICATIONS 运行时权限，
@@ -88,5 +102,11 @@ object AlertNotifier {
                 description = "规则里写了「提醒」的那一刻"
             }
         )
+    }
+}
+
+class IncidentReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: android.content.Intent) {
+        AutomationRunner.handleIncident(intent.getLongExtra("incident", 0), intent.getBooleanExtra("retry", false))
     }
 }

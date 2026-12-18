@@ -26,6 +26,8 @@ object AccountSwitchVision {
         val agreementChecked: Boolean? = null,
         val qqAccounts: List<QqAccountEntry> = emptyList(),
         val cnUid: String? = null,
+        val loading: Boolean = false,
+        val blocked: Boolean = false,
     )
 
     /**
@@ -72,6 +74,9 @@ object AccountSwitchVision {
         val fullOcr = OcrEngine.recognize(bitmap)
         val fullBoxes = toOcrBoxes(fullOcr, bitmap.width, bitmap.height)
         val detection = AccountSwitchPolicy.classifyScreen(fullBoxes)
+        if (com.xiaoti.auto.automation.RunnerPolicy.accountBlocked(fullOcr.fullText)) {
+            return FrameReport(detection, blocked = true)
+        }
 
         if (events != null) {
             val candidate = if (detection.screen == AccountScreen.UNKNOWN &&
@@ -106,7 +111,11 @@ object AccountSwitchVision {
                 FrameReport(detection = detection, cnUid = uid)
             }
 
-            else -> FrameReport(detection = detection)
+            else -> FrameReport(
+                detection = detection,
+                loading = detection.screen == AccountScreen.UNKNOWN &&
+                    com.xiaoti.auto.automation.RunnerPolicy.isGameLoadingText(fullOcr.fullText),
+            )
         }
     }
 

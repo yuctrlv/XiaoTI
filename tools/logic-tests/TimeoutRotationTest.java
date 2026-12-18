@@ -8,7 +8,8 @@ public class TimeoutRotationTest {
         AppSettings settings = AppSettings.INSTANCE;
         check(new AppSettings.Snapshot().getFrameTimeout() == 15);
         check(settings.resolveFrameTimeout(45) == 15);
-        for (int n : new int[]{0, 15, 30, 90, 180}) check(settings.resolveFrameTimeout(n) == n);
+        for (int n : new int[]{0, 30, 90, 180}) check(settings.resolveFrameTimeout(n) == 15);
+        for (int n : new int[]{5, 10, 15}) check(settings.resolveFrameTimeout(n) == n);
         AccountProfile a = new AccountProfile("a",LoginPlatform.QQ,"1","","",true,0,"",0,0);
         AccountProfile b = new AccountProfile("b",LoginPlatform.QQ,"2","","",true,1,"",0,0);
         MultiAccountConfig cfg = new MultiAccountConfig(true,"a",List.of(a,b));

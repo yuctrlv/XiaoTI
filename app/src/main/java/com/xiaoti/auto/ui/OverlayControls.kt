@@ -10,7 +10,7 @@ internal object OverlayControls {
                 switchingOnly: Boolean): List<OverlayAction> = buildList {
         if (ready) add(if (preview) OverlayAction.HIDE else OverlayAction.SHOW)
         if (running) {
-            if (!switchingOnly) add(if (waiting) OverlayAction.RESUME else OverlayAction.PAUSE)
+            if (!switchingOnly || waiting) add(if (waiting) OverlayAction.RESUME else OverlayAction.PAUSE)
             add(OverlayAction.STOP)
         } else {
             add(OverlayAction.HOME)

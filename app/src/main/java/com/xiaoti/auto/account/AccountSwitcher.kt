@@ -26,7 +26,7 @@ object AccountSwitcher {
 
     private const val STEP_POLL_MS = 900L
     private const val AFTER_TAP_MS = 1100L
-    private const val MAX_SWITCH_DURATION_MS = 95_000L
+    private const val MAX_SWITCH_DURATION_MS = 180_000L
     private const val MAX_SAME_ACTION_RETRY = 5
 
     sealed class SwitchResult {
@@ -47,9 +47,12 @@ object AccountSwitcher {
         val maskedQq = AccountProfilePolicy.maskQqForLog(targetAccount.qqNumber)
         val humanize = AppSettings.load(appCtx).humanizeLevel
         var events = com.xiaoti.auto.automation.EventPopup()
-        val startMs = System.currentTimeMillis()
-
         var taps = 0
+        val startMs = android.os.SystemClock.elapsedRealtime()
+        val window = com.xiaoti.auto.automation.RecognitionWindow().apply { begin("UNKNOWN", startMs) }
+        fun remaining() = window.remaining(android.os.SystemClock.elapsedRealtime(), 0, 15)
+        fun timedOut() = SwitchResult.Failed("「${targetAccount.displayName}」切号页面等待超时（${window.limitSeconds(0, 15)} 秒）", taps)
+
         var previousScreen: AccountScreen? = null
         var observedTaps = 0
         var returningUid: String? = null
@@ -69,7 +72,8 @@ object AccountSwitcher {
         )
 
         while (!isCancelled()) {
-            val elapsed = System.currentTimeMillis() - startMs
+            if (remaining() == 0L) return timedOut()
+            val elapsed = android.os.SystemClock.elapsedRealtime() - startMs
             if (elapsed > MAX_SWITCH_DURATION_MS) {
                 val msg = "切换账号「${targetAccount.displayName}」超时（>${MAX_SWITCH_DURATION_MS / 1000}s），已中止"
                 RunLog.record(RunLog.Kind.SYS, text = msg)
@@ -84,13 +88,23 @@ object AccountSwitcher {
 
             val (frameId, bmp) = frame
             val report = try {
-                AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
+                kotlinx.coroutines.withTimeoutOrNull(remaining()) {
+                    AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
+                } ?: return timedOut()
             } finally {
                 if (!bmp.isRecycled) bmp.recycle()
             }
 
             if (isCancelled()) break
+            if (remaining() == 0L) return timedOut()
+            if (report.blocked) return SwitchResult.Failed("检测到账号限制，请手动核对", taps)
             val det = report.detection
+            // 过渡帧识别不到页面时沿用原时钟，避免在已知页与未知页之间抖动续期。
+            if (det.screen != AccountScreen.UNKNOWN) window.begin(det.screen.name, android.os.SystemClock.elapsedRealtime())
+            else if (det.target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) != null) {
+                window.begin(det.detail, android.os.SystemClock.elapsedRealtime())
+            }
+            window.observeLoading(report.loading)
             if (taps != observedTaps || det.screen != previousScreen) {
                 val page = when (det.screen.name) {
                     "LOGIN_PAGE" -> "游戏登录"
@@ -357,6 +371,18 @@ object AccountSwitcher {
                 }
 
                 AccountScreen.UNKNOWN -> {
+                    val back = det.target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY)
+                    if (back != null) {
+                        val key = "back:${det.detail}"
+                        if (lastActionKey != key) sameActionCount = 0
+                        if (++sameActionCount > 2) return SwitchResult.Failed("未能离开${det.detail}", taps)
+                        lastActionKey = key
+                        onStatus("从${det.detail}返回大厅")
+                        tapHumanized(back, humanize)
+                        taps++
+                        delay(AFTER_TAP_MS)
+                        continue
+                    }
                     val close = det.target(AccountSwitchPolicy.KEY_CLOSE_EVENT)
                     if (close != null) {
                         onStatus("双帧识别到活动弹窗，关闭后继续核对账号")

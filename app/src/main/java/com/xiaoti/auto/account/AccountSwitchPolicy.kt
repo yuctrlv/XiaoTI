@@ -103,6 +103,7 @@ object AccountSwitchPolicy {
     const val KEY_AGREE = "agree"
     const val KEY_SWITCH_ACCOUNT = "switch_account"
     const val KEY_REJECT = "reject"
+    const val KEY_BACK_TO_LOBBY = "back_to_lobby"
     const val KEY_CLOSE_EVENT = "close_event"
     const val KEY_ENTER_HAZARD = "enter_hazard"
     const val KEY_SETTINGS = "settings"
@@ -292,6 +293,22 @@ object AccountSwitchPolicy {
                 targets = targets,
                 detail = "游戏大厅页",
             )
+        }
+
+        // 只在标题位置和列表特征同时匹配时允许返回，避免把大厅底栏当返回按钮。
+        val stations = setOf("技术中心", "工作台", "制药台", "防具台")
+        val title = boxes.firstOrNull { it.cx < 0.24f && it.cy < 0.12f &&
+            normalize(it.text).trimStart('<', '〈', '‹') in stations + "特勤处" }
+        if (title != null && confirmBox == null && cancelBox == null) {
+            val overview = title.text.contains("特勤处") && hasAnyText(boxes, "升级制造") &&
+                stations.count { hasAnyText(boxes, it) } >= 2
+            val list = !title.text.contains("特勤处") && hasAnyText(boxes, "全部类型", "已解锁") &&
+                hasAnyText(boxes, "价格", "品质")
+            if (overview || list) {
+                return ScreenDetection(AccountScreen.UNKNOWN,
+                    mapOf(KEY_BACK_TO_LOBBY to NormPoint(0.026f, title.cy)),
+                    if (overview) "特勤处总览" else "制造列表")
+            }
         }
 
         val enter = boxes.firstOrNull {

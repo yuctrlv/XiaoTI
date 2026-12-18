@@ -58,6 +58,12 @@ object AccountStore {
         update(context) { it.copy(enabled = enabled) }
     }
 
+    fun returnAccountId(context: Context): String = prefs(context).getString("return_account", "").orEmpty()
+
+    fun setReturnAccount(context: Context, id: String) {
+        prefs(context).edit().putString("return_account", id).apply()
+    }
+
     fun setActiveAccount(context: Context, accountId: String) {
         update(context) { cfg ->
             if (accountId.isBlank() || cfg.findById(accountId) != null) {
@@ -127,6 +133,7 @@ object AccountStore {
     }
 
     fun removeAccount(context: Context, accountId: String) {
+        if (returnAccountId(context) == accountId) setReturnAccount(context, "")
         update(context) { cfg ->
             val kept = cfg.accounts
                 .filterNot { it.id == accountId }

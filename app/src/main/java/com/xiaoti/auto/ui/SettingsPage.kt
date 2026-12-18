@@ -547,17 +547,17 @@ private fun RunSettingsSubPage(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("画面无变化等待超时", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.onSurface)
+                Text("识别等待上限", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.onSurface)
                 LspBadge(if (settings.frameTimeout <= 0) "一直等待" else "${settings.frameTimeout} 秒")
             }
             Text(
-                "普通步骤默认等待 15 秒。游戏加载、切号和单独设置了时限的步骤按各自规则执行。",
+                "普通步骤默认 15 秒，重试和翻页不会重新计时。切号每页最多 15 秒，识别到游戏加载时最多等 60 秒。",
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
                 color = c.onSurfaceVariant,
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0 to "不限时", AppSettings.DEFAULT_FRAME_TIMEOUT to "15秒", 30 to "30秒", 90 to "90秒", 180 to "3分").forEach { (sec, lbl) ->
+                listOf(5 to "5秒", 10 to "10秒", AppSettings.DEFAULT_FRAME_TIMEOUT to "15秒").forEach { (sec, lbl) ->
                     LspChip(
                         text = lbl,
                         selected = settings.frameTimeout == sec,

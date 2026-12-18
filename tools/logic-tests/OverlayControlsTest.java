@@ -23,6 +23,7 @@ public class OverlayControlsTest {
         expect(true, true, true, true, false, HIDE, RESUME, STOP);
         expect(true, false, true, false, true, SHOW, STOP);
         expect(false, false, true, false, true, STOP);
+        expect(true, true, true, true, true, HIDE, RESUME, STOP);
         for (int width : new int[]{62,284,348}) {
             check(controls.edge(400,width,false,6)==6);
             check(controls.edge(400,width,true,6)==394-width);
