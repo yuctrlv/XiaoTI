@@ -402,6 +402,31 @@ fun RunPage(
                 }
             }
 
+            if (accounts.accounts.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("切换游戏账号", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.onSurface)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        accounts.loginTargets.forEach { account ->
+                            val current = account.id == accounts.activeAccountId
+                            LspChip(
+                                text = account.displayName,
+                                subtitle = if (current) "上次登录 · 点此核对" else "点击切换",
+                                selected = current,
+                                enabled = !busy && !switchLocked && profile != null,
+                                onClick = {
+                                    if (!shizuku.hasShellPower) showShizukuGuide = true
+                                    else if (profile != null) AutomationRunner.switchOnly(context, profile, account.id)
+                                },
+                            )
+                        }
+                    }
+                    Text("只切换登录，不领取、不制造，不改变轮换名单。", fontSize = 11.sp, color = c.onSurfaceVariant)
+                }
+            }
+
             // ── ① LSPosed 招牌顶部激活状态卡 + 主操作按钮 ──
             LspCard(
                 containerColor = bannerBg,
@@ -451,7 +476,7 @@ fun RunPage(
                         )
                     }
                     Spacer(Modifier.height(6.dp))
-                } else if (auto.running) {
+                } else if (auto.running && auto.taskId != AutomationRunner.SWITCH_ONLY) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -497,7 +522,7 @@ fun RunPage(
                         )
                     }
                     Spacer(Modifier.height(6.dp))
-                } else if (ready && (auto.finished || sessionActive)) {
+                } else if (ready && (auto.finished || sessionActive) && auto.taskId != AutomationRunner.SWITCH_ONLY) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -830,7 +855,7 @@ fun RunPage(
                             )
                         }
                     }
-                    Text("正在查看「${viewed.displayName}」的配置，点选账号不会切换游戏登录。",
+                    Text("正在编辑「${viewed.displayName}」的制造配置。切换登录请点首页上方的账号。",
                         fontSize = 11.sp, color = c.onSurfaceVariant)
                 }
                 stations.forEach { st ->

@@ -51,6 +51,9 @@ data class MultiAccountConfig(
     val rotationAccounts: List<AccountProfile>
         get() = if (enabled) enabledAccounts else emptyList()
 
+    /** 首页立即切号独立于自动任务的参与名单。 */
+    val loginTargets: List<AccountProfile> get() = accounts.sortedBy { it.order }
+
     val missingTarget: Boolean get() = enabled && accounts.none { it.enabled }
 
     fun viewedAccount(selectedId: String): AccountProfile? {

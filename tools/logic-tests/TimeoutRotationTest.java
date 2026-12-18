@@ -21,6 +21,10 @@ public class TimeoutRotationTest {
         check(single.getRotationAccounts().equals(List.of(b)));
         check(single.viewedAccount("a").equals(b));
         check(!single.getMissingTarget());
+        check(single.getLoginTargets().equals(List.of(disabled,b)));
+        check(new MultiAccountConfig(false,"a",List.of(b,a)).getLoginTargets().equals(List.of(a,b)));
+        check(single.findById("a").equals(disabled));
+        check(single.getRotationAccounts().equals(List.of(b)));
         check(new MultiAccountConfig(true,"a",List.of(b)).getRotationAccounts().equals(List.of(b)));
         check(new MultiAccountConfig(true,"a",List.of(disabled)).getMissingTarget());
         check(!new MultiAccountConfig(false,"a",List.of()).getMissingTarget());

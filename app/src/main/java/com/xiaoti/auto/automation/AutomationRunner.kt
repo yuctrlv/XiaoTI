@@ -2,6 +2,9 @@
 
 import android.content.Context
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import com.xiaoti.auto.virtual.VirtualDisplayConfig
 import android.graphics.BitmapFactory
 import android.util.Log
 import kotlin.math.abs
@@ -99,7 +102,7 @@ object AutomationRunner {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
     @Volatile private var profileRef: AppProfile = AppProfile.empty()
     @Volatile private var appContext: Context? = null
     @Volatile private var lastStartArgs: StartArgs? = null
@@ -274,6 +277,59 @@ object AutomationRunner {
         return true
     }
 
+    // 与制造任务共用互斥和停止入口，切号本身不进入 runAll，也不写制造计时。
+    @Synchronized
+    fun switchOnly(context: Context, profile: AppProfile, accountId: String) {
+        if (isRunning() || com.xiaoti.auto.account.AccountRecorder.state.value.running) return
+        val ctx = context.applicationContext
+        val target = AccountStore.reload(ctx).findById(accountId) ?: return
+        val pkg = profile.packageName
+        val initial = State(
+            running = true, packageName = pkg, taskId = SWITCH_ONLY,
+            progress = RunProgress(account = target.displayName, stage = "切换账号", action = "准备副屏"),
+            detail = "正在准备切换到「${target.displayName}」",
+        )
+        _state.value = initial
+        job = ownScope.launch(Dispatchers.IO) {
+            try {
+                check(pkg.isNotBlank()) { "未找到游戏" }
+                check(VirtualScreenClient.bind()) { "请先连接 Shizuku" }
+                val screen = withTimeoutOrNull(5000) { VirtualScreenClient.state.first { it.connected } }
+                    ?: error("副屏服务连接超时")
+                check(!VirtualScreenClient.isPackageRunningOnMain(pkg)) { "请先退出主屏游戏，再点切换" }
+                if (screen.displayId < 0) {
+                    val cfg = VirtualDisplayConfig.load(ctx)
+                    check(VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi) > 0) { "副屏创建失败" }
+                    delay(900)
+                }
+                check(VirtualScreenClient.state.value.displayId > 0) { "副屏未就绪" }
+                check(VirtualScreenClient.launchPackage(pkg)) { "游戏启动失败" }
+                delay(700)
+                val result = AccountSwitcher.ensureLoggedIn(ctx, target, { !isActive }) { msg ->
+                    if (isActive) _state.value = initial.copy(detail = msg, progress = initial.progress.copy(action = msg))
+                }
+                if (!isActive) return@launch
+                val detail = when (result) {
+                    is AccountSwitcher.SwitchResult.Success -> "已核对「${target.displayName}」，未执行制造"
+                    is AccountSwitcher.SwitchResult.Failed -> result.reason
+                }
+                val ok = result is AccountSwitcher.SwitchResult.Success
+                _state.value = initial.copy(running = false, finished = ok, interrupted = !ok, detail = detail)
+                RunLog.record(RunLog.Kind.TASK, text = detail)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                if (!isActive) return@launch
+                val detail = e.message ?: "切号失败"
+                _state.value = initial.copy(running = false, interrupted = true, detail = detail)
+                RunLog.record(RunLog.Kind.SYS, text = detail)
+            }
+        }
+    }
+
+    const val SWITCH_ONLY = "manual_account_switch"
+
+    @Synchronized
     fun start(
         scope: CoroutineScope? = null,
         profile: AppProfile,

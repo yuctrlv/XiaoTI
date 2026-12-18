@@ -671,7 +671,7 @@ object OverlayPanel {
                     }
 
                     // ── 跑完 / 待命直接启动行（无需回主界面重启！） ──
-                    if (ready && !auto.running) {
+                    if (ready && !auto.running && auto.taskId != AutomationRunner.SWITCH_ONLY) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -708,7 +708,7 @@ object OverlayPanel {
                                     scope.launch(Dispatchers.IO) { VirtualScreenClient.back() }
                                 },
                             )
-                            if (auto.running && !auto.needsUser && !auto.paused) {
+                            if (auto.running && !auto.needsUser && !auto.paused && auto.taskId != AutomationRunner.SWITCH_ONLY) {
                                 OverlayTileBtn(
                                     text = if (auto.loopForever) "循环:开" else "循环:关",
                                     bg = if (auto.loopForever) c.primaryContainer else c.surfaceVariant,

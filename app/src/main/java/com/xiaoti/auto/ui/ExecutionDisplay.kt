@@ -8,6 +8,8 @@ internal data class ExecutionDisplay(val title: String, val summary: String)
 internal fun AutomationRunner.State.executionDisplay(): ExecutionDisplay? {
     val status = when {
         stopped -> "已停止"
+        taskId == AutomationRunner.SWITCH_ONLY && finished -> "账号已就绪"
+        taskId == AutomationRunner.SWITCH_ONLY && interrupted -> "切换未完成"
         incompleteCrafts > 0 && !running -> "本轮部分完成"
         interrupted -> "执行中断"
         finished -> "本轮已完成"
