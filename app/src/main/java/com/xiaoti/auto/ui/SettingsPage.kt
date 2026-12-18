@@ -551,13 +551,13 @@ private fun RunSettingsSubPage(
                 LspBadge(if (settings.frameTimeout <= 0) "一直等待" else "${settings.frameTimeout} 秒")
             }
             Text(
-                "等待当前步骤超过该时长后原地暂停提醒（不会终止任务，随时可点继续）；选「不限时」适合加载较慢的大型游戏。",
+                "普通步骤默认等待 15 秒。游戏加载、切号和单独设置了时限的步骤按各自规则执行。",
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
                 color = c.onSurfaceVariant,
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0 to "不限时", 30 to "30秒", 45 to "45秒", 90 to "90秒", 180 to "3分").forEach { (sec, lbl) ->
+                listOf(0 to "不限时", AppSettings.DEFAULT_FRAME_TIMEOUT to "15秒", 30 to "30秒", 90 to "90秒", 180 to "3分").forEach { (sec, lbl) ->
                     LspChip(
                         text = lbl,
                         selected = settings.frameTimeout == sec,

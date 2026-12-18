@@ -104,7 +104,7 @@ object AutomationRunner {
     @Volatile private var appContext: Context? = null
     @Volatile private var lastStartArgs: StartArgs? = null
     /** 画面无变化超时秒数；0 表示一直等待不主动超时 */
-    @Volatile private var timeoutSec: Int = 45
+    @Volatile private var timeoutSec: Int = AppSettings.DEFAULT_FRAME_TIMEOUT
     @Volatile private var retryCap: Int = 3
     @Volatile private var loopForeverFlag: Boolean = false
     @Volatile private var unattendedRunFlag: Boolean = false
@@ -278,7 +278,7 @@ object AutomationRunner {
         scope: CoroutineScope? = null,
         profile: AppProfile,
         context: Context? = null,
-        timeoutSec: Int = 45,
+        timeoutSec: Int = AppSettings.DEFAULT_FRAME_TIMEOUT,
         retryCap: Int = 3,
         loopForever: Boolean = false,
         clearSavedProgress: Boolean = false,

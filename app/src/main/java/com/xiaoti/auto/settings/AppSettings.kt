@@ -13,6 +13,15 @@ object AppSettings {
     const val KEY_THRESHOLD = "match_threshold"
     const val KEY_MAX_RETRY = "max_retry"
     const val KEY_OVERLAY = "control_overlay"
+    const val DEFAULT_FRAME_TIMEOUT = 15
+
+    // 旧版本会把默认值一并存入设置，读到旧档位时也采用新默认值。
+    fun resolveFrameTimeout(seconds: Int): Int = when {
+        seconds == 45 -> DEFAULT_FRAME_TIMEOUT
+        seconds <= 0 -> 0
+        else -> seconds.coerceIn(5, 300)
+    }
+
     const val KEY_FRAME_TIMEOUT = "frame_timeout"
     const val KEY_CROP_MAIN_SCREEN = "crop_main_screen"
     const val KEY_UI_STYLE = "ui_style"
@@ -146,7 +155,7 @@ object AppSettings {
         /** 悬浮窗显示模式 */
         val panel: Panel = Panel.IN_APP,
         /** 画面无变化等待多久后暂停提醒（秒）；0 = 一直等待不主动超时 */
-        val frameTimeout: Int = 45,
+        val frameTimeout: Int = DEFAULT_FRAME_TIMEOUT,
         /** 悬浮球「框选截模板」默认截取来源：true=当前主屏，false=虚拟副屏 */
         val cropMainScreen: Boolean = true,
         /** 界面视觉风格（MD3 / 澎湃极简） */
@@ -196,7 +205,7 @@ object AppSettings {
             maxRetry = p.getInt(KEY_MAX_RETRY, 3).coerceIn(1, 10),
             panel = runCatching { Panel.valueOf(p.getString(KEY_OVERLAY, Panel.IN_APP.name)!!) }
                 .getOrDefault(Panel.IN_APP),
-            frameTimeout = p.getInt(KEY_FRAME_TIMEOUT, 45).let { if (it <= 0) 0 else it.coerceIn(5, 300) },
+            frameTimeout = resolveFrameTimeout(p.getInt(KEY_FRAME_TIMEOUT, DEFAULT_FRAME_TIMEOUT)),
             cropMainScreen = p.getBoolean(KEY_CROP_MAIN_SCREEN, true),
             uiStyle = runCatching { UiStyle.valueOf(p.getString(KEY_UI_STYLE, UiStyle.MATERIAL_YOU.name)!!) }
                 .getOrDefault(UiStyle.MATERIAL_YOU),
