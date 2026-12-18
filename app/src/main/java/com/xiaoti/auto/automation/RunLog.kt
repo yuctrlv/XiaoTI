@@ -43,8 +43,19 @@ object RunLog {
         val seq: Long = 0,
         /** 未知位置报错现场截图路径（空表示无截图） */
         val imagePath: String = "",
-    )
+    ) {
+        val isIncident: Boolean get() = imagePath.isNotBlank() ||
+            listOf("失败", "超时", "🛑", "中断", "未找到", "❌").any { it in text }
+    }
 
+    data class Round(val start: Long, val events: List<Entry>)
+    private val _rounds = MutableStateFlow<List<Round>>(emptyList())
+    val rounds = _rounds.asStateFlow()
+    private var active = 0L
+    private var location = ""
+    private var loaded = false
+    private const val KEEP_ROUNDS = 30
+    private const val MAX_EVENTS = 500
     private const val MAX_ENTRIES = 400
     private const val MAX_FILE_BYTES = 512L * 1024L
     private const val FILE_NAME = "run.log"
@@ -74,7 +85,71 @@ object RunLog {
         appContext = context.applicationContext
         enabled = on
         // 重启后把上一次的日志读回来；内存里空着不代表文件里没有。
-        loadFromFile()
+        synchronized(lock) {
+            if (!loaded) {
+                loadFromFile()
+                _rounds.value = historyFiles().take(KEEP_ROUNDS).mapNotNull { f ->
+                    val start = f.nameWithoutExtension.toLongOrNull() ?: return@mapNotNull null
+                    val events = runCatching { f.readLines().mapNotNull(::parseFileLine) }.getOrNull()
+                    if (events.isNullOrEmpty()) null else Round(start, events)
+                }
+                loaded = true
+            }
+        }
+    }
+
+    private fun historyDir() = appContext?.let { File(it.filesDir, "rounds") }
+    private fun historyFiles() = historyDir()?.listFiles { f -> f.extension == "log" }
+        ?.sortedByDescending { it.name } ?: emptyList()
+
+    fun beginRound(number: Int) = synchronized(lock) {
+        active = maxOf(System.currentTimeMillis(), (_rounds.value.firstOrNull()?.start ?: 0L) + 1)
+        location = ""
+        record(Kind.TASK, text = "开始第 ${number} 轮")
+    }
+
+    fun locate(label: String) = synchronized(lock) { location = label }
+
+    fun finishRound(result: String) = synchronized(lock) {
+        if (active != 0L) {
+            location = ""
+            record(Kind.TASK, text = result)
+            active = 0L
+        }
+    }
+
+    // 在同一把锁内登记内存事件并排队写盘，避免清空后出现旧记录。
+    private fun archive(e: Entry) {
+        if (active == 0L || e.kind !in setOf(Kind.TASK, Kind.ACT, Kind.SCROLL) && e.imagePath.isBlank()) return
+        val start = active
+        val rounds = _rounds.value
+        val current = rounds.firstOrNull()?.takeIf { it.start == start }
+        val events = current?.events.orEmpty()
+        val item = if (location.isBlank()) e else e.copy(text = "$location · ${e.text}")
+        if (events.lastOrNull()?.text == item.text && item.imagePath.isBlank()) return
+        // 保留开头、首次异常和最近的动作。达到上限后分批压缩，避免频繁改写。
+        val compact = events.size >= MAX_EVENTS
+        val retained = if (compact) {
+            val older = events.dropLast(350)
+            (older.take(1) + older.filter { it.isIncident }.take(10) + events.takeLast(350)).distinctBy { it.seq }
+        } else events
+        val updated = Round(start, retained + item)
+        _rounds.value = listOf(updated) + rounds.drop(if (current == null) 0 else 1).take(KEEP_ROUNDS - 1)
+        io.execute {
+            val dir = historyDir() ?: return@execute
+            runCatching {
+                dir.mkdirs()
+                val file = File(dir, "$start.log")
+                if (compact) {
+                    val temp = File(dir, "$start.tmp")
+                    temp.bufferedWriter().use { writer ->
+                        updated.events.forEach { writer.appendLine(fileLine(it)) }
+                    }
+                    if (!temp.renameTo(file)) temp.delete()
+                } else file.appendText(fileLine(item) + "\n")
+                if (current == null) historyFiles().drop(KEEP_ROUNDS).forEach { it.delete() }
+            }
+        }
     }
 
     fun setEnabled(context: Context, on: Boolean) {
@@ -119,8 +194,9 @@ object RunLog {
             seqCounter++
             e = Entry(System.currentTimeMillis(), kind, taskId, ruleId, text.replace("\n", " ⏎ "), score, seqCounter, imagePath)
             _entries.value = (listOf(e) + _entries.value).take(MAX_ENTRIES)
+            archive(e)
+            writeFile(e)
         }
-        writeFile(e)
     }
 
     /**
@@ -142,9 +218,12 @@ object RunLog {
     }
 
     /** 一键清空：内存和文件一起清 */
-    fun clear() {
-        synchronized(lock) { _entries.value = emptyList() }
+    fun clear() = synchronized(lock) {
+        _entries.value = emptyList()
+        _rounds.value = emptyList()
         io.execute {
+            historyFiles().forEach { it.delete() }
+            file()?.let { File(it.parentFile, "$FILE_NAME.1").delete() }
             runCatching { file()?.delete() }
             runCatching { file()?.createNewFile() }
             runCatching { externalMirrorFile()?.delete() }
@@ -156,7 +235,11 @@ object RunLog {
     /** 导出成纯文本，塞进剪贴板或者分享 */
     fun exportText(): String = buildString {
         appendLine("DFM 运行日志 · ${formatTime(System.currentTimeMillis())}")
-        appendLine("共 ${_entries.value.size} 条")
+        _rounds.value.forEach { round ->
+            appendLine("任务 · ${Date(round.start)}")
+            round.events.forEach { appendLine(line(it)) }
+        }
+        appendLine("实时日志 · 共 ${_entries.value.size} 条")
         appendLine()
         _entries.value.reversed().forEach { appendLine(line(it)) }
     }
@@ -171,7 +254,7 @@ object RunLog {
         if (e.text.isNotBlank()) { append(" | "); append(e.text) }
     }
 
-    fun formatTime(at: Long): String = clock.format(Date(at))
+    fun formatTime(at: Long): String = synchronized(clock) { clock.format(Date(at)) }
 
     private fun file(): File? = appContext?.let { File(it.filesDir, FILE_NAME) }
 

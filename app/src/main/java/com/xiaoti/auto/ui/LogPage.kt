@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import com.xiaoti.auto.BuildConfig
 import com.xiaoti.auto.R
 import com.xiaoti.auto.automation.LogExporter
+import com.xiaoti.auto.automation.ErrorSnapshotStore
 import com.xiaoti.auto.automation.RunLog
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Text
@@ -82,6 +83,9 @@ fun LogPage(
     enabled: Boolean = true,
 ) {
     val all by RunLog.entries.collectAsState()
+    val rounds by RunLog.rounds.collectAsState()
+    var overview by remember { mutableStateOf(true) }
+    var expanded by remember { mutableStateOf<Long?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val c = LspTheme.colors
@@ -128,13 +132,13 @@ fun LogPage(
         // 顶栏（对标 LSPosed LogsFragment Toolbar）
         LspTopBar(
             title = "日志",
-            subtitle = if (enabled) "记录中 · 共 ${all.size} 条" else "已关闭 · 前往设置开启",
+            subtitle = if (enabled && overview) "本地保留最近 30 轮 · 已记录 ${rounds.size} 轮" else if (enabled) "记录中 · 共 ${all.size} 条" else "已关闭 · 前往设置开启",
             actions = {
                 LspBadge(
                     text = "导出",
                     bg = c.primaryContainer,
                     fg = c.onPrimaryContainer,
-                    onClick = if (all.isNotEmpty()) {
+                    onClick = if (all.isNotEmpty() || rounds.isNotEmpty()) {
                         {
                             statusTip = LogExporter.export(context)
                             Toast.makeText(context, statusTip, Toast.LENGTH_LONG).show()
@@ -142,13 +146,14 @@ fun LogPage(
                     } else null,
                 )
                 LspBadge(
-                    text = "复制",
+                    text = if (overview) "复制概览" else "复制",
                     bg = c.surfaceVariant,
                     fg = c.onSurface,
-                    onClick = if (shown.isNotEmpty()) {
+                    onClick = if (if (overview) rounds.isNotEmpty() else shown.isNotEmpty()) {
                         {
-                            val text = shown.joinToString("\n") { formatSingleLine(it) }
-                            copyText("dfm-log", text, "已复制 ${shown.size} 条日志")
+                            val rows = if (overview) rounds.map { it.events.last() } else shown
+                            val text = rows.joinToString("\n") { formatSingleLine(it) }
+                            copyText("dfm-log", text, "已复制 ${rows.size} 条日志")
                         }
                     } else null,
                 )
@@ -156,162 +161,207 @@ fun LogPage(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (all.isNotEmpty()) c.errorContainer else c.surfaceVariant)
+                        .background(if (all.isNotEmpty() || rounds.isNotEmpty()) c.errorContainer else c.surfaceVariant)
                         .let { mod ->
-                            if (all.isNotEmpty()) mod.combinedClickable(onClick = { confirmClear = true }) else mod
+                            if (all.isNotEmpty() || rounds.isNotEmpty()) mod.combinedClickable(onClick = { confirmClear = true }) else mod
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Delete,
                         contentDescription = "清空日志",
-                        tint = if (all.isNotEmpty()) c.onErrorContainer else c.onSurfaceVariant.copy(alpha = 0.4f),
+                        tint = if (all.isNotEmpty() || rounds.isNotEmpty()) c.onErrorContainer else c.onSurfaceVariant.copy(alpha = 0.4f),
                         modifier = Modifier.size(17.dp),
                     )
                 }
             },
         )
 
-        // 分类标签栏（对标 LSPosed TabLayout）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            LogFilter.entries.forEach { tab ->
-                LspChip(
-                    text = tab.label,
-                    selected = filter == tab,
-                    onClick = { filter = tab },
-                    modifier = Modifier.weight(1f),
-                )
-            }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LspChip("任务概览", overview, { overview = true }, Modifier.weight(1f))
+            LspChip("实时日志", !overview, { overview = false }, Modifier.weight(1f))
         }
-
-        // 搜索框 + 换行 / 置顶 / 置底工具条
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            LspTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = "按关键词 / 规则 ID 筛选…",
+        if (overview) {
+            if (rounds.isEmpty()) {
+                LspCard(modifier = Modifier.padding(16.dp)) {
+                    Text("还没有任务记录", color = c.onSurface, fontWeight = FontWeight.Bold)
+                    Text("下次运行后，这里会显示每轮任务。旧记录可在实时日志中查看。", color = c.onSurfaceVariant)
+                }
+            }
+            LazyColumn(
                 modifier = Modifier.weight(1f),
-            )
-            LspBadge(
-                text = if (wordWrap) "换行" else "单行",
-                bg = if (wordWrap) c.primaryContainer else c.surfaceVariant,
-                fg = if (wordWrap) c.onPrimaryContainer else c.onSurfaceVariant,
-                onClick = { wordWrap = !wordWrap },
-            )
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(c.surfaceVariant)
-                    .combinedClickable(
-                        onClick = {
-                            if (shown.isNotEmpty()) scope.launch { listState.animateScrollToItem(0) }
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
+                contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "置顶", tint = c.onSurface, modifier = Modifier.size(18.dp))
-            }
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(c.surfaceVariant)
-                    .combinedClickable(
-                        onClick = {
-                            if (shown.isNotEmpty()) scope.launch { listState.animateScrollToItem(shown.lastIndex) }
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "置底", tint = c.onSurface, modifier = Modifier.size(18.dp))
-            }
-        }
-
-        if (statusTip.isNotBlank()) {
-            Text(
-                text = statusTip,
-                fontSize = 11.sp,
-                color = c.primary,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
-            )
-        }
-
-        LspDivider()
-
-        if (shown.isEmpty()) {
-            LspCard(
-                modifier = Modifier.padding(16.dp),
-                containerColor = c.surfaceVariant,
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = "空日志",
-                        tint = c.primary,
-                        modifier = Modifier.size(36.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            if (all.isEmpty()) "暂无运行日志" else "没有匹配的日志记录",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = c.onSurface,
-                        )
-                        Text(
-                            if (all.isEmpty()) {
-                                "运行后这里会实时记录每帧识别分数、动作执行与系统状态。\n" +
-                                    "本地路径：Android/data/${BuildConfig.APPLICATION_ID}/files/run.log（超过 512KB 自动滚动）。"
-                            } else {
-                                "请尝试切换分类标签或清空搜索关键词。"
-                            },
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                            color = c.onSurfaceVariant,
-                        )
+                rounds.forEach { round ->
+                    item(key = round.start) {
+                        val open = expanded == round.start
+                        val issue = round.events.firstOrNull { it.isIncident }
+                        LspCard(onClick = { expanded = if (open) null else round.start }) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(android.text.format.DateFormat.format("MM/dd HH:mm:ss", round.start).toString(),
+                                    fontWeight = FontWeight.Bold, color = c.onSurface)
+                                Text(if (open) "收起" else "展开", color = c.primary)
+                            }
+                            Text(round.events.last().text, color = c.onSurfaceVariant, fontSize = 13.sp)
+                            if (issue != null && issue != round.events.last()) {
+                                Text("首次异常 · ${issue.text}", color = c.error, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    if (expanded == round.start) {
+                        items(round.events, key = { "r${round.start}-${it.seq}" }) { entry ->
+                            LogEntryRow(entry = entry, wordWrap = true,
+                                onCopy = { copyText("event", formatSingleLine(entry), "已复制") },
+                                onViewSnapshot = if (entry.imagePath.isNotBlank() && File(entry.imagePath).isFile)
+                                    { { viewingSnapshot = entry } } else null)
+                        }
                     }
                 }
             }
         } else {
-            Text(
-                "显示 ${shown.size} / ${all.size} 条 · 点击任意日志可复制该条",
-                fontSize = 11.sp,
-                color = c.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
-            )
-            LazyColumn(
-                state = listState,
+            // 分类标签栏（对标 LSPosed TabLayout）
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 20.dp),
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(shown, key = { it.seq }) { entry ->
-                    LogEntryRow(
-                        entry = entry,
-                        wordWrap = wordWrap,
-                        onCopy = {
-                            copyText("dfm-log-line", formatSingleLine(entry), "已复制该条日志")
-                        },
-                        onViewSnapshot = if (entry.imagePath.isNotBlank() && File(entry.imagePath).isFile) {
-                            { viewingSnapshot = entry }
-                        } else null,
+                LogFilter.entries.forEach { tab ->
+                    LspChip(
+                        text = tab.label,
+                        selected = filter == tab,
+                        onClick = { filter = tab },
+                        modifier = Modifier.weight(1f),
                     )
+                }
+            }
+
+            // 搜索框 + 换行 / 置顶 / 置底工具条
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LspTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "按关键词 / 规则 ID 筛选…",
+                    modifier = Modifier.weight(1f),
+                )
+                LspBadge(
+                    text = if (wordWrap) "换行" else "单行",
+                    bg = if (wordWrap) c.primaryContainer else c.surfaceVariant,
+                    fg = if (wordWrap) c.onPrimaryContainer else c.onSurfaceVariant,
+                    onClick = { wordWrap = !wordWrap },
+                )
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.surfaceVariant)
+                        .combinedClickable(
+                            onClick = {
+                                if (shown.isNotEmpty()) scope.launch { listState.animateScrollToItem(0) }
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "置顶", tint = c.onSurface, modifier = Modifier.size(18.dp))
+                }
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.surfaceVariant)
+                        .combinedClickable(
+                            onClick = {
+                                if (shown.isNotEmpty()) scope.launch { listState.animateScrollToItem(shown.lastIndex) }
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "置底", tint = c.onSurface, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            if (statusTip.isNotBlank()) {
+                Text(
+                    text = statusTip,
+                    fontSize = 11.sp,
+                    color = c.primary,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+                )
+            }
+
+            LspDivider()
+
+            if (shown.isEmpty()) {
+                LspCard(
+                    modifier = Modifier.padding(16.dp),
+                    containerColor = c.surfaceVariant,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "空日志",
+                            tint = c.primary,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                if (all.isEmpty()) "暂无运行日志" else "没有匹配的日志记录",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.onSurface,
+                            )
+                            Text(
+                                if (all.isEmpty()) {
+                                    "运行后这里会实时记录每帧识别分数、动作执行与系统状态。\n" +
+                                        "本地路径：Android/data/${BuildConfig.APPLICATION_ID}/files/run.log（超过 512KB 自动滚动）。"
+                                } else {
+                                    "请尝试切换分类标签或清空搜索关键词。"
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = c.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    "显示 ${shown.size} / ${all.size} 条 · 点击任意日志可复制该条",
+                    fontSize = 11.sp,
+                    color = c.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+                )
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 20.dp),
+                ) {
+                    items(shown, key = { it.seq }) { entry ->
+                        LogEntryRow(
+                            entry = entry,
+                            wordWrap = wordWrap,
+                            onCopy = {
+                                copyText("dfm-log-line", formatSingleLine(entry), "已复制该条日志")
+                            },
+                            onViewSnapshot = if (entry.imagePath.isNotBlank() && File(entry.imagePath).isFile) {
+                                { viewingSnapshot = entry }
+                            } else null,
+                        )
+                    }
                 }
             }
         }
@@ -320,7 +370,7 @@ fun LogPage(
     if (confirmClear) {
         LspConfirmDialog(
             title = "清空全部运行日志？",
-            message = "当前共有 ${all.size} 条日志记录，清空后将同时删除本地 run.log 文件，无法撤销。如需留档请先点「导出」。",
+            message = "将删除任务概览、实时日志和异常现场，无法撤销。",
             confirmText = "确认清空",
             onConfirm = {
                 confirmClear = false
@@ -332,7 +382,31 @@ fun LogPage(
     }
 
     viewingSnapshot?.let { entry ->
-        val bmp = remember(entry.imagePath) { BitmapFactory.decodeFile(entry.imagePath) }
+        val frames = remember(entry.imagePath) { ErrorSnapshotStore.replay(entry.imagePath) }
+        var playing by remember(entry.imagePath) { mutableStateOf(false) }
+        var bmp by remember(entry.imagePath) { mutableStateOf<android.graphics.Bitmap?>(null) }
+        var ocr by remember(entry.imagePath) { mutableStateOf("") }
+        LaunchedEffect(entry.imagePath, playing) {
+            val sequence = if (playing) frames else listOf(File(entry.imagePath))
+            val start = android.os.SystemClock.elapsedRealtime()
+            for (file in sequence) {
+                if (playing) {
+                    val offset = file.nameWithoutExtension.toLong() - frames.first().nameWithoutExtension.toLong()
+                    kotlinx.coroutines.delay(start + offset - android.os.SystemClock.elapsedRealtime())
+                }
+                val (bitmap, text) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val source = if (playing) file else frames.lastOrNull()
+                    val raw = source?.let { File(it.parentFile, it.nameWithoutExtension + ".txt") }
+                    BitmapFactory.decodeFile(file.path) to runCatching { raw?.readText().orEmpty() }.getOrDefault("")
+                }
+                bmp = bitmap
+                ocr = text
+            }
+            if (playing) {
+                kotlinx.coroutines.delay(400)
+                playing = false
+            }
+        }
         LspDialog(onDismissRequest = { viewingSnapshot = null }) {
             Text("报错现场截图", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.onSurface)
             Text(
@@ -341,9 +415,15 @@ fun LogPage(
                 lineHeight = 17.sp,
                 color = c.onSurfaceVariant,
             )
-            if (bmp != null) {
+            if (frames.size > 1) {
+                LspBadge(text = if (playing) "停止回放" else "回放异常前画面 · ${frames.size} 帧",
+                    bg = c.primaryContainer, fg = c.onPrimaryContainer, onClick = { playing = !playing })
+            }
+            if (ocr.isNotBlank()) Text("识别 · $ocr", maxLines = 3, fontSize = 11.sp, color = c.onSurfaceVariant)
+            val current = bmp
+            if (current != null) {
                 Image(
-                    bitmap = bmp.asImageBitmap(),
+                    bitmap = current.asImageBitmap(),
                     contentDescription = "现场截图",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier

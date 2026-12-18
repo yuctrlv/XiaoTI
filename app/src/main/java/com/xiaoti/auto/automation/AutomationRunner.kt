@@ -325,10 +325,13 @@ object AutomationRunner {
         )
         job = ownScope.launch {
             try {
+                ErrorSnapshotStore.reset()
                 runAll()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                RunLog.finishRound("已停止")
                 throw cancelled
             } catch (t: Throwable) {
+                RunLog.finishRound("执行中断 · ${t.message}")
                 Log.e(TAG, "跑挂了", t)
                 _state.value = _state.value.copy(
                     running = false,
@@ -341,6 +344,7 @@ object AutomationRunner {
             }
         }
         job?.invokeOnCompletion {
+            ErrorSnapshotStore.reset()
             restoreTargetAppAudio()
         }
     }
@@ -445,6 +449,7 @@ object AutomationRunner {
             val tasks = profile.enabledTasks.filter { it.stepCount > 0 }
             if (tasks.isEmpty()) break
 
+            RunLog.beginRound(round)
             if (round > 1) {
                 appContext?.let { ProgressStore.clear(it, profile.packageName) }
                 _state.value = _state.value.copy(
@@ -470,11 +475,14 @@ object AutomationRunner {
                         stepName = "", stepIndex = -1, totalSteps = 0, stepRuleId = "",
                         detail = "$prefix · 正在确认登录状态",
                     )
+                    ErrorSnapshotStore.reset()
+                    RunLog.locate("$prefix · 切换账号")
                     val switchRes = AccountSwitcher.ensureLoggedIn(
                         context = ctx,
                         targetAccount = acc,
                         isCancelled = { !isActive },
                         onStatus = { msg ->
+                            RunLog.record(RunLog.Kind.ACT, text = msg)
                             _state.value = _state.value.copy(
                                 detail = "$prefix · $msg",
                                 progress = _state.value.progress.copy(action = msg),
@@ -511,6 +519,7 @@ object AutomationRunner {
 
                         is AccountSwitcher.SwitchResult.Failed -> {
                             failedSwitches++
+                            RunLog.record(RunLog.Kind.TASK, text = "切号失败 · ${switchRes.reason}")
                             taps += switchRes.taps
                             RunLog.record(
                                 RunLog.Kind.SYS,
@@ -533,6 +542,7 @@ object AutomationRunner {
             }
 
             if (loopForeverFlag && isActive && fatalStopDetail.isBlank() && craftFailures.isEmpty()) {
+                RunLog.finishRound("本轮结束")
                 round++
             } else {
                 break
@@ -587,7 +597,7 @@ object AutomationRunner {
             history = history.toList(),
         )
         Log.i(TAG, if (succeeded) "✅ $doneMsg" else doneMsg)
-        RunLog.record(RunLog.Kind.TASK, taskId = profileRef.packageName, text = doneMsg)
+        RunLog.finishRound(doneMsg)
 
         // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
         if (succeeded) {
@@ -668,6 +678,7 @@ object AutomationRunner {
             if (stageSteps.isEmpty()) continue
             val stationId = stageSteps.firstOrNull { it.bindStation.isNotBlank() }?.bindStation.orEmpty()
             val stageLabel = latestSettings.dfmStations.find { it.id == stationId }?.name ?: stage.stageName
+            RunLog.locate(listOf(_state.value.progress.account, stageLabel).filter { it.isNotBlank() }.joinToString(" · "))
             _state.value = _state.value.copy(
                 progress = _state.value.progress.atStage(stageLabel, stationId, stationOrder),
                 stepName = "", stepRuleId = "", stepIndex = -1, totalSteps = stageSteps.size,
@@ -809,6 +820,9 @@ object AutomationRunner {
         val eventPopup = EventPopup()
         var waitStartedAt = System.currentTimeMillis()
         var loadingGraceStartedAt = 0L
+        var lastFrameTaps = 0
+        var lastScreenText = emptyList<String>()
+        var lastStepLabel = ""
         var autoHomeAttempts = 0
         var taps = 0
         val loopCounts = mutableMapOf<String, Int>()
@@ -1074,6 +1088,19 @@ object AutomationRunner {
                 addAll(interruptRules)
             }
             val snap = Analyzer.analyze(jpeg, profile, probeList, rotationIndex = rotationIndex)
+            if (RunLog.enabled) {
+                val screenText = snap.lines.map { it.text }
+                if (lastStepLabel.isNotBlank() && taps > lastFrameTaps) {
+                    val overlap = RunnerPolicy.ocrLineOverlapRatio(lastScreenText, screenText)
+                    val result = if (overlap < 0f) "文字不足，无法比较"
+                        else "前后文字重合 ${(overlap * 100).toInt()}%"
+                    RunLog.record(RunLog.Kind.ACT, taskId = task.id, text = "「$lastStepLabel」操作后 · $result")
+                }
+                lastScreenText = screenText
+                lastFrameTaps = taps
+                lastStepLabel = step.displayName
+            }
+            ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
 
             // 全局拦截步优先检查：命中后处理完直接进入下一帧，不推进主步骤指针
             if (interruptRules.isNotEmpty()) {
@@ -1826,6 +1853,7 @@ object AutomationRunner {
                 val jpeg = VirtualScreenClient.grabFrameForOcr(90)
                 if (jpeg != null) {
                     val snap = Analyzer.analyze(jpeg, profile, listOf(subRule))
+                    ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
                     val subHit = snap.hits.firstOrNull { it.rule.id == subRule.id }
                     if (subHit != null && (subHit.points.isNotEmpty() || ca.fixedNx >= 0f)) {
                         val (nx, ny) = if (ca.fixedNx >= 0f && ca.fixedNy >= 0f) {
@@ -2521,6 +2549,7 @@ object AutomationRunner {
     ): RuleScore? {
         val frame = VirtualScreenClient.grabFrameForOcr(90) ?: return null
         val snap = Analyzer.analyze(frame, profile, listOf(searchRule), ocrCropNorm = CRAFT_LIST_CROP)
+        ErrorSnapshotStore.observe(frame, snap.lines.joinToString(" ") { it.text })
         return snap.hits.firstOrNull {
             it.rule.id == searchRule.id && (searchRule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
         }
@@ -2625,7 +2654,7 @@ object AutomationRunner {
                 if (!verified) {
                     craftFailures += selectedRule.targetText
                     val msg = "制造台「${stageName.ifBlank { selectedRule.bindStation }}」点选「${selectedRule.targetText}」后右侧核对不符，已安全返回总览防买错"
-                    RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = selectedRule.id, text = "🛑 $msg")
+                    RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = selectedRule.id, imagePath = appContext?.let { ErrorSnapshotStore.save(it) }.orEmpty(), text = "🛑 $msg")
                     appContext?.let {
                         AlertNotifier.notify(it, "craft_verify_${selectedRule.bindStation}", "防买错拦截已跳过本台", msg, 5_000)
                     }
@@ -2640,7 +2669,7 @@ object AutomationRunner {
         } else if (step.bindRole == "craft_slot" && step.bindStation.isNotBlank()) {
             craftFailures += step.targetText
             val msg = "制造台「${stageName.ifBlank { step.bindStation }}」滑到底未找到目标道具「${step.targetText}」，已返回总览并跳过本台"
-            RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "↷ $msg")
+            RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, imagePath = appContext?.let { ErrorSnapshotStore.save(it) }.orEmpty(), text = "↷ $msg")
             appContext?.let {
                 AlertNotifier.notify(it, "craft_miss_${step.bindStation}", "跳过未找到的制造道具", msg, 5_000)
             }
@@ -2877,6 +2906,7 @@ object AutomationRunner {
             val jpeg = VirtualScreenClient.grabFrameForOcr(90)
             if (jpeg != null) {
                 val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
+                ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
                 val hit = snap.hits.firstOrNull {
                     it.rule.id == rule.id && (rule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
                 }
@@ -2902,6 +2932,7 @@ object AutomationRunner {
             val diffPct = computeFrameDiffPercent(prevJpeg, jpeg, rule)
             prevJpeg = jpeg
             val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
+            ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
             val currOcrTexts = extractScrollTexts(snap.lines)
             val ocrOverlap = RunnerPolicy.ocrLineOverlapRatio(prevOcrTexts, currOcrTexts)
             prevOcrTexts = currOcrTexts

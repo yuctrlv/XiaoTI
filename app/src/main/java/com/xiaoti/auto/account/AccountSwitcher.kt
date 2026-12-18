@@ -51,6 +51,7 @@ object AccountSwitcher {
 
         var taps = 0
         var previousScreen: AccountScreen? = null
+        var observedTaps = 0
         var returningUid: String? = null
         var returnChecks = 0
         if (targetAccount.cnUid.isNotBlank() && !AccountSwitchPolicy.isCompleteUid(targetAccount.cnUid)) {
@@ -90,6 +91,26 @@ object AccountSwitcher {
 
             if (isCancelled()) break
             val det = report.detection
+            if (taps != observedTaps || det.screen != previousScreen) {
+                val page = when (det.screen.name) {
+                    "LOGIN_PAGE" -> "游戏登录"
+                    "QQ_AUTH_CONFIRM" -> "QQ 授权"
+                    "QQ_ACCOUNT_PICKER" -> "QQ 账号列表"
+                    "QQ_SECONDARY_AUTH" -> "QQ 二次授权"
+                    "GAME_LOBBY" -> "游戏大厅"
+                    "GAME_SETTINGS" -> "游戏设置"
+                    "LOGOUT_CONFIRM" -> "退出确认"
+                    "UNKNOWN" -> "未识别"
+                    else -> det.screen.name
+                }
+                val label = when {
+                    taps == observedTaps -> "当前页面"
+                    previousScreen == det.screen -> "点击后仍在"
+                    else -> "点击后识别到"
+                }
+                RunLog.record(RunLog.Kind.ACT, text = "$label · $page")
+                observedTaps = taps
+            }
             if (det.screen != previousScreen) samples = AccountSwitchPolicy.UidSamples()
             previousScreen = det.screen
             // 设置页核验后只允许直接返回大厅，不跨过登录、切号等页面复用结果。

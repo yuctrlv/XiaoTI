@@ -1,36 +1,82 @@
 package com.xiaoti.auto.automation
 
 import android.content.Context
+import android.os.SystemClock
 import java.io.File
 
-/**
- * 未知位置报错现场截图存储：
- * 环形保留最近 [MAX_SNAPSHOTS] 张 JPEG，自动清理旧图，防止占满手机存储空间。
- */
+/** 复用副屏识别帧，按原始时间间隔回放。切号及未通过隐私检查的帧不入缓冲。 */
 object ErrorSnapshotStore {
+    private const val MAX_BYTES = 8 * 1024 * 1024
+    private const val WINDOW = 15_000L
+    private val sensitive = Regex("授权|二维码|验证码|密码|登录|登陆|手机号|切换账号|QQ账号|隐私政策|用户协议|微信支付")
+    private data class Frame(val time: Long, val jpeg: ByteArray, val text: String)
+    private val frames = ArrayDeque<Frame>()
+    private var bytes = 0
+    private var hidden = false
 
-    private const val DIR_NAME = "error_snapshots"
-    private const val MAX_SNAPSHOTS = 20
+    fun dir(context: Context) = File(context.filesDir, "error_snapshots")
 
-    fun dir(context: Context): File = File(context.filesDir, DIR_NAME)
+    @Synchronized fun reset() {
+        frames.clear()
+        bytes = 0
+        hidden = false
+    }
 
-    fun save(context: Context, jpegBytes: ByteArray?): String {
-        if (jpegBytes == null || jpegBytes.isEmpty()) return ""
+    private fun trim(now: Long) {
+        while (frames.isNotEmpty() && (now - frames.first().time > WINDOW || bytes > MAX_BYTES)) {
+            bytes -= frames.removeFirst().jpeg.size
+        }
+    }
+
+    @Synchronized fun observe(jpeg: ByteArray, text: String) {
+        if (!RunLog.enabled || text.isBlank() || sensitive.containsMatchIn(text.replace(" ", ""))) {
+            reset()
+            hidden = true
+            return
+        }
+        hidden = false
+        val now = SystemClock.elapsedRealtime()
+        if (frames.isNotEmpty() && now - frames.last().time < 300) return
+        frames.addLast(Frame(now, jpeg, text.take(600)))
+        bytes += jpeg.size
+        trim(now)
+    }
+
+    @Synchronized fun save(context: Context, jpegBytes: ByteArray? = null): String {
+        if (hidden || !RunLog.enabled) return ""
+        trim(SystemClock.elapsedRealtime())
+        val image = jpegBytes ?: frames.lastOrNull()?.jpeg ?: return ""
+        if (image.isEmpty()) return ""
+        val root = dir(context)
         return runCatching {
-            val d = dir(context)
-            d.mkdirs()
-            val out = File(d, "err_${System.currentTimeMillis()}.jpg")
-            out.writeBytes(jpegBytes)
-            // 环形清理：只保留最新的 MAX_SNAPSHOTS 张
-            val all = d.listFiles { f -> f.isFile && f.name.endsWith(".jpg") }
-                ?.sortedByDescending { it.lastModified() }
-                ?: emptyList()
-            all.drop(MAX_SNAPSHOTS).forEach { runCatching { it.delete() } }
+            root.mkdirs()
+            val out = File.createTempFile("err_", ".jpg", root)
+            out.writeBytes(image)
+            val folder = File(root, out.nameWithoutExtension)
+            if (frames.isNotEmpty() && folder.mkdirs()) {
+                for (frame in frames) {
+                    File(folder, "${frame.time}.jpg").writeBytes(frame.jpeg)
+                    File(folder, "${frame.time}.txt").writeText(frame.text)
+                }
+            }
+            root.listFiles { f -> f.isFile && f.extension == "jpg" }.orEmpty()
+                .sortedByDescending { it.lastModified() }.drop(10).forEach {
+                    File(root, it.nameWithoutExtension).deleteRecursively()
+                    it.delete()
+                }
             out.absolutePath
         }.getOrDefault("")
     }
 
-    fun clear(context: Context) {
+    fun replay(path: String): List<File> {
+        val image = File(path)
+        return File(image.parentFile, image.nameWithoutExtension)
+            .listFiles { f -> f.extension == "jpg" && f.nameWithoutExtension.toLongOrNull() != null }
+            .orEmpty().sortedBy { it.nameWithoutExtension.toLong() }
+    }
+
+    @Synchronized fun clear(context: Context) {
+        reset()
         runCatching { dir(context).deleteRecursively() }
     }
 }
