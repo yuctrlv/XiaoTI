@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
@@ -106,7 +107,7 @@ import kotlin.math.hypot
  * - 直连 [VirtualScreenClient.livePreviewFrame]（~18 FPS，横屏自动扶正宽卡，零 JPEG/IPC 延迟）；
  * - 展开默认自动打开副屏画面（可配置，默认开）；
  * - 拖动区与画面交互区严格分离：仅拖顶部标题栏移动浮窗，画面区域 100% 透传「点击 + 滑动」给副屏，
- *   配合底部「返回 / 暂停 / 继续」实现随时人工接管（处理登录/验证码/异常弹窗）。
+ *   配合底部「暂停 / 继续自动」实现随时人工接管（处理登录/验证码/异常弹窗）。
  */
 object OverlayPanel {
 
@@ -152,11 +153,6 @@ object OverlayPanel {
             if (startExpanded) {
                 expandedState.value = true
                 if (autoOpen) previewOpenState.value = true
-                mainHandler.post {
-                    val m = wm ?: return@post
-                    val l = params ?: return@post
-                    repositionForMode(appCtx, m, l, expanded = true, landscape = VirtualScreenClient.state.value.isLandscapeNow)
-                }
             }
             setTemporarilyHidden(false)
             return true
@@ -223,9 +219,7 @@ object OverlayPanel {
             },
             onDragEnd = {
                 lastTouchAt.value = System.currentTimeMillis()
-                if (!expandedState.value) {
-                    snapToEdge(appCtx, manager, layout)
-                }
+                snapToEdge(appCtx, manager, layout)
             },
             onAnyTouch = {
                 lastTouchAt.value = System.currentTimeMillis()
@@ -250,23 +244,11 @@ object OverlayPanel {
                             LspThemeProvider(style = cfg.uiStyle, themeMode = cfg.themeMode, accentColor = cfg.accentColor) {
                                 OverlayContent(
                                     appCtx = appCtx,
-                                    autoOpenPreview = cfg.autoOpenPreview,
-                                    onToggleExpand = { expand, land ->
+                                    onToggleExpand = { expand ->
+                                        snapAnimator?.cancel()
                                         expandedState.value = expand
-                                        if (expand && cfg.autoOpenPreview) {
-                                            previewOpenState.value = true
-                                        }
+                                        if (expand && cfg.autoOpenPreview) previewOpenState.value = true
                                         lastTouchAt.value = System.currentTimeMillis()
-                                        mainHandler.post {
-                                            repositionForMode(appCtx, manager, layout, expand, land)
-                                        }
-                                    },
-                                    onLayoutWidthChanged = { land ->
-                                        if (expandedState.value) {
-                                            mainHandler.post {
-                                                repositionForMode(appCtx, manager, layout, expanded = true, landscape = land)
-                                            }
-                                        }
                                     },
                                     onHide = { hide() },
                                 )
@@ -281,6 +263,33 @@ object OverlayPanel {
             )
         }
 
+        // 展开、收起预览和旋转时使用实际测量宽度，避免右侧停在旧位置。
+        var lastScreenWidth = dm.widthPixels
+        frame.addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val width = right - left
+            val height = bottom - top
+            val screenWidth = appCtx.resources.displayMetrics.widthPixels
+            val reposition = width != oldRight - oldLeft || screenWidth != lastScreenWidth
+            lastScreenWidth = screenWidth
+            if (reposition || height != oldBottom - oldTop) {
+                view.post {
+                    if (rootFrame !== view || view.width != width || view.height != height) return@post
+                    val metrics = appCtx.resources.displayMetrics
+                    val yInset = dp(appCtx, 24)
+                    val y = layout.y.coerceIn(yInset, (metrics.heightPixels - height - yInset).coerceAtLeast(yInset))
+                    val x = if (reposition) {
+                        snapAnimator?.cancel()
+                        OverlayControls.edge(metrics.widthPixels, width, dockRight, dp(appCtx, 6))
+                    } else layout.x
+                    if (layout.x != x || layout.y != y) {
+                        layout.x = x
+                        layout.y = y
+                        runCatching { manager.updateViewLayout(view, layout) }
+                    }
+                }
+            }
+        }
+
         return runCatching {
             hostOwners.start()
             manager.addView(frame, layout)
@@ -289,11 +298,6 @@ object OverlayPanel {
             wm = manager
             params = layout
             showing = true
-            if (startExpanded) {
-                mainHandler.post {
-                    repositionForMode(appCtx, manager, layout, expanded = true, landscape = VirtualScreenClient.state.value.isLandscapeNow)
-                }
-            }
             Log.i(TAG, "✅ 高帧率交互悬浮窗已启动")
             true
         }.onFailure {
@@ -333,7 +337,7 @@ object OverlayPanel {
         val w = frame.width.coerceAtLeast(dp(context, 56))
         val center = layout.x + w / 2
         dockRight = center >= sw / 2
-        val targetX = if (dockRight) (sw - w - margin).coerceAtLeast(0) else margin
+        val targetX = OverlayControls.edge(sw, w, dockRight, margin)
         val startX = layout.x
         if (abs(targetX - startX) <= 2) return
 
@@ -350,37 +354,10 @@ object OverlayPanel {
         }
     }
 
-    private fun repositionForMode(
-        context: Context,
-        manager: WindowManager,
-        layout: WindowManager.LayoutParams,
-        expanded: Boolean,
-        landscape: Boolean,
-    ) {
-        val frame = rootFrame ?: return
-        val sw = context.resources.displayMetrics.widthPixels
-        val margin = dp(context, 8)
-        if (expanded) {
-            val cardW = dp(context, if (landscape) 348 else 268)
-            layout.x = if (dockRight) {
-                (sw - cardW - margin).coerceAtLeast(margin)
-            } else {
-                margin
-            }
-            runCatching { manager.updateViewLayout(frame, layout) }
-        } else {
-            val ballW = dp(context, 62)
-            layout.x = if (dockRight) (sw - ballW - dp(context, 6)).coerceAtLeast(0) else dp(context, 6)
-            runCatching { manager.updateViewLayout(frame, layout) }
-        }
-    }
-
     @Composable
     private fun OverlayContent(
         appCtx: Context,
-        autoOpenPreview: Boolean,
-        onToggleExpand: (Boolean, Boolean) -> Unit,
-        onLayoutWidthChanged: (Boolean) -> Unit,
+        onToggleExpand: (Boolean) -> Unit,
         onHide: () -> Unit,
     ) {
         val expanded by expandedState.collectAsState()
@@ -412,16 +389,11 @@ object OverlayPanel {
         }
 
         // 遇到需要人工处理（登录/验证码/卡住）时自动展开小窗和副屏预览，方便用户直接手动操作！
-        LaunchedEffect(auto.needsUser) {
+        LaunchedEffect(auto.needsUser, ready) {
             if (auto.needsUser && ready) {
-                if (!expanded) onToggleExpand(true, isLandscape)
+                if (!expanded) onToggleExpand(true)
                 previewOpenState.value = true
             }
-        }
-
-        // 横竖屏切换时自动调整小窗横坐标防止超出屏幕边缘
-        LaunchedEffect(isLandscape, expanded) {
-            if (expanded) onLayoutWidthChanged(isLandscape)
         }
 
         LaunchedEffect(expanded, touchStamp) {
@@ -456,7 +428,7 @@ object OverlayPanel {
                     .background(panelBg, CircleShape)
                     .border(1.2.dp, if (auto.running) c.primary else panelBorder, CircleShape)
                     .pointerInput(isLandscape) {
-                        detectTapGestures(onTap = { onToggleExpand(true, isLandscape) })
+                        detectTapGestures(onTap = { onToggleExpand(true) })
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -477,7 +449,10 @@ object OverlayPanel {
                 )
             }
         } else {
-            val cardWidth = if (previewOpen && ready && isLandscape) 332.dp else 252.dp
+            val config = LocalConfiguration.current
+            val wide = previewOpen && ready && isLandscape
+            val cardWidth = minOf(if (wide) 332.dp else 268.dp, (config.screenWidthDp - 28).coerceAtLeast(1).dp)
+            val maxPreviewHeight = (config.screenHeightDp - 228).coerceAtLeast(60).dp
             val cardShape = RoundedCornerShape(18.dp)
 
             LaunchedEffect(tapFeedback) {
@@ -511,6 +486,11 @@ object OverlayPanel {
                             modifier = Modifier.size(22.dp),
                         )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                display?.title ?: "小替", fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                color = c.onSurface, maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -537,18 +517,15 @@ object OverlayPanel {
                                         ),
                                 )
                                 Text(
-                                    text = display?.summary ?: when {
-                                        ready -> "副屏 #${screen.displayId} · ${if (isLandscape) "横屏" else "竖屏"}"
-                                        else -> "待命中"
-                                    },
-                                    fontSize = 10.sp,
-                                    color = if (auto.needsUser) c.error else c.onSurfaceVariant,
-                                    maxLines = 2,
+                                    text = display?.summary ?: if (ready) "副屏已就绪" else "等待启动",
+                                    fontSize = 11.sp,
+                                    color = if (auto.needsUser || auto.interrupted) c.error else c.onSurfaceVariant,
+                                    maxLines = if (auto.needsUser || auto.paused || auto.interrupted) 4 else 2,
                                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                        OverlayCircleBtn("—", bg = c.surfaceVariant, fg = c.onSurfaceVariant) { onToggleExpand(false, isLandscape) }
+                        OverlayCircleBtn("—", bg = c.surfaceVariant, fg = c.onSurfaceVariant) { onToggleExpand(false) }
                         OverlayCircleBtn("✕", bg = c.surfaceVariant, fg = c.onSurfaceVariant) { onHide() }
                     }
 
@@ -559,7 +536,8 @@ object OverlayPanel {
                         exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
                     ) {
                         val bmp = liveFrame
-                        val boxHeight = if (isLandscape) 186.dp else 264.dp
+                        val ratio = bmp?.let { it.height.toFloat() / it.width } ?: (9f / 16f)
+                        val boxHeight = minOf(maxPreviewHeight, if (isLandscape) (cardWidth - 22.dp) * ratio.coerceIn(0.4f, 0.8f) else 264.dp)
                         BoxWithConstraints(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -631,151 +609,39 @@ object OverlayPanel {
                         }
                     }
 
-                    // ── 人工确认 / 暂停提醒条（说明为什么暂停，并直接提供「继续自动 / 跳过此步」！） ──
-                    if (auto.running && (auto.needsUser || auto.paused)) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (auto.needsUser) c.errorContainer else c.warningContainer)
-                                .padding(horizontal = 9.dp, vertical = 7.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = auto.detail.ifBlank { "等待人工确认，操作完点「继续自动」" },
-                                fontSize = 10.sp,
-                                lineHeight = 14.sp,
-                                color = if (auto.needsUser) c.onErrorContainer else c.onWarningContainer,
-                                maxLines = 2,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                OverlayTileBtn(
-                                    text = "继续自动",
-                                    bg = c.primary,
-                                    fg = c.onPrimary,
-                                    modifier = Modifier.weight(1.35f),
-                                    onClick = { AutomationRunner.resume() },
-                                )
-                                OverlayTileBtn(
-                                    text = "跳过此步",
-                                    bg = c.surface,
-                                    fg = c.onSurface,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { AutomationRunner.skipCurrentStep() },
-                                )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OverlayControls.actions(
+                            ready, previewOpen, auto.running, auto.paused || auto.needsUser,
+                            auto.taskId == AutomationRunner.SWITCH_ONLY,
+                        ).forEach { action ->
+                            val (bg, fg) = when (action) {
+                                OverlayAction.STOP -> c.errorContainer to c.onErrorContainer
+                                OverlayAction.RESUME -> c.primaryContainer to c.onPrimaryContainer
+                                OverlayAction.PAUSE -> c.warningContainer to c.onWarningContainer
+                                else -> c.surfaceVariant to c.onSurface
                             }
-                        }
-                    }
-
-                    // ── 跑完 / 待命直接启动行（无需回主界面重启！） ──
-                    if (ready && !auto.running && auto.taskId != AutomationRunner.SWITCH_ONLY) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            OverlayTileBtn(
-                                text = if (auto.finished) "再跑一轮" else "开始自动",
-                                bg = c.primary,
-                                fg = c.onPrimary,
-                                modifier = Modifier.weight(1.15f),
-                                onClick = { AutomationRunner.restart(appCtx, loopForever = false) },
-                            )
-                            OverlayTileBtn(
-                                text = "循环运行",
-                                bg = c.primaryContainer,
-                                fg = c.onPrimaryContainer,
-                                modifier = Modifier.weight(1f),
-                                onClick = { AutomationRunner.restart(appCtx, loopForever = true) },
-                            )
-                        }
-                    }
-
-                    // ── 人工接管微操作条（返回键 / 暂停继续 / 循环开关 / 看副屏） ──
-                    if (ready) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            OverlayTileBtn(
-                                text = "返回键",
-                                bg = c.surfaceVariant,
-                                fg = c.onSurface,
-                                modifier = Modifier.weight(0.9f),
-                                onClick = {
-                                    scope.launch(Dispatchers.IO) { VirtualScreenClient.back() }
-                                },
-                            )
-                            if (auto.running && !auto.needsUser && !auto.paused && auto.taskId != AutomationRunner.SWITCH_ONLY) {
-                                OverlayTileBtn(
-                                    text = if (auto.loopForever) "循环:开" else "循环:关",
-                                    bg = if (auto.loopForever) c.primaryContainer else c.surfaceVariant,
-                                    fg = if (auto.loopForever) c.onPrimaryContainer else c.onSurface,
-                                    modifier = Modifier.weight(0.95f),
-                                    onClick = { AutomationRunner.setLoopForever(!auto.loopForever) },
-                                )
-                                OverlayTileBtn(
-                                    text = "暂停",
-                                    bg = c.warningContainer,
-                                    fg = c.onWarningContainer,
-                                    modifier = Modifier.weight(0.8f),
-                                    onClick = { AutomationRunner.pause() },
-                                )
-                            } else {
-                                OverlayTileBtn(
-                                    text = if (previewOpen) "收画面" else "看副屏",
-                                    bg = if (previewOpen) c.primaryContainer else c.surfaceVariant,
-                                    fg = if (previewOpen) c.onPrimaryContainer else c.onSurface,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { previewOpenState.value = !previewOpen },
-                                )
-                            }
-                            if (auto.running) {
-                                OverlayTileBtn(
-                                    text = "停止",
-                                    bg = c.errorContainer,
-                                    fg = c.onErrorContainer,
-                                    modifier = Modifier.weight(0.8f),
-                                    onClick = { AutomationRunner.stop() },
-                                )
-                            } else {
-                                OverlayTileBtn(
-                                    text = "回小替",
-                                    bg = c.surfaceVariant,
-                                    fg = c.onSurface,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        onToggleExpand(false, isLandscape)
+                            OverlayTileBtn(action.label, bg, fg, Modifier.weight(1f)) {
+                                when (action) {
+                                    OverlayAction.SHOW -> previewOpenState.value = true
+                                    OverlayAction.HIDE -> previewOpenState.value = false
+                                    OverlayAction.PAUSE -> AutomationRunner.pause()
+                                    OverlayAction.RESUME -> AutomationRunner.resume()
+                                    OverlayAction.STOP -> AutomationRunner.stop()
+                                    OverlayAction.HOME -> {
+                                        onToggleExpand(false)
                                         runCatching {
                                             appCtx.startActivity(
                                                 Intent(appCtx, MainActivity::class.java)
                                                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                                             )
                                         }
-                                    },
-                                )
+                                    }
+                                }
                             }
                         }
-                    }
-
-                    if (!ready && !autoOpenPreview) {
-                        OverlayTileBtn(
-                            text = "回到小替",
-                            bg = c.surfaceVariant,
-                            fg = c.onSurface,
-                            modifier = Modifier.fillMaxWidth().height(36.dp),
-                            onClick = {
-                                onToggleExpand(false, isLandscape)
-                                runCatching {
-                                    appCtx.startActivity(
-                                        Intent(appCtx, MainActivity::class.java)
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                                    )
-                                }
-                            },
-                        )
                     }
                 }
             }
@@ -786,7 +652,7 @@ object OverlayPanel {
     private fun OverlayCircleBtn(label: String, bg: Color, fg: Color, onClick: () -> Unit) {
         Box(
             modifier = Modifier
-                .size(26.dp)
+                .size(32.dp)
                 .clip(CircleShape)
                 .background(bg, CircleShape)
                 .clickable(onClick = onClick),
@@ -802,18 +668,17 @@ object OverlayPanel {
         bg: Color,
         fg: Color,
         modifier: Modifier = Modifier,
-        enabled: Boolean = true,
         onClick: () -> Unit,
     ) {
         Box(
             modifier = modifier
-                .height(33.dp)
+                .height(38.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(bg, RoundedCornerShape(10.dp))
-                .clickable(enabled = enabled, onClick = onClick),
+                .clickable(onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = fg, maxLines = 1)
+            Text(text, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = fg, maxLines = 1)
         }
     }
 
