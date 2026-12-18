@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import com.xiaoti.auto.virtual.VirtualDisplayConfig
 import android.graphics.BitmapFactory
+import com.xiaoti.auto.rules.StationPage
 import android.util.Log
 import kotlin.math.abs
 import kotlin.random.Random
@@ -821,6 +822,7 @@ object AutomationRunner {
         val stationOrder = stages.flatMap { it.ruleIds }.mapNotNull { stationByRule[it] }
             .filter { it.isNotBlank() }.distinct()
         var totalTaps = 0
+        var previousStation = ""
         for (stage in stages) {
             if (!isActive || fatalStopDetail.isNotBlank()) break
             // 每个阶段前重新读取最新 AppSettings，确保刚刚在总览页自动识别出的制造台等级立刻生效！
@@ -845,11 +847,13 @@ object AutomationRunner {
                 selectedCraft = curSelectedCraft,
                 fallbackCraft = curFallbackCraft,
                 initialSteps = stageSteps,
+                requireOverview = previousStation.isNotBlank() && stationId in StationPage.names && stationId != previousStation,
                 taskIndex = taskIndex,
                 taskCount = taskCount,
                 history = history,
                 outerRound = outerRound,
             )
+            if (stationId in StationPage.names) previousStation = stationId
             if (fatalStopDetail.isNotBlank()) break
         }
         return totalTaps
@@ -944,6 +948,7 @@ object AutomationRunner {
         selectedCraft: Map<String, String>,
         fallbackCraft: Map<String, String>,
         initialSteps: List<ScreenRule>,
+        requireOverview: Boolean,
         taskIndex: Int,
         taskCount: Int,
         history: MutableList<String>,
@@ -952,6 +957,7 @@ object AutomationRunner {
         var profile = initialProfile
         var task = initialTask
         var steps = initialSteps
+        val gate = StationGate(initialSteps, requireOverview)
         var interruptRules = task.steps.filter { it.isInterrupt }
         val interruptHits = mutableMapOf<String, MutableList<Long>>()
         if (steps.isEmpty()) return 0
@@ -974,7 +980,6 @@ object AutomationRunner {
         var lastFrameTaps = 0
         var lastScreenText = emptyList<String>()
         var lastStepLabel = ""
-        var autoHomeAttempts = 0
         var taps = 0
         val loopCounts = mutableMapOf<String, Int>()
         val doneRules = mutableSetOf<String>().apply {
@@ -1252,11 +1257,11 @@ object AutomationRunner {
             window.begin("${step.id}:$index:$currentLoopRound", android.os.SystemClock.elapsedRealtime())
             fun remaining() = window.remaining(android.os.SystemClock.elapsedRealtime(), step.stepTimeoutSec, timeoutSec)
             fun timeoutStep() {
-                if (step.optionalStep && step.bindRole != "craft_slot") {
+                if (!gate.awaitingOverview && step.optionalStep && step.bindRole != "craft_slot") {
                     advance("可选步骤未出现")
                     return
                 }
-                val msg = "「${step.displayName}」识别超时（${window.limitSeconds(step.stepTimeoutSec, timeoutSec)} 秒）"
+                val msg = if (gate.awaitingOverview) "未确认特勤处总览，已停止切换制造台" else "「${step.displayName}」识别超时（${window.limitSeconds(step.stepTimeoutSec, timeoutSec)} 秒）"
                 pauseAndAwaitUser(task, step, index, steps.size, PauseReason.TIMEOUT, msg, taps)
             }
             if (remaining() == 0L) {
@@ -1420,6 +1425,23 @@ object AutomationRunner {
                 }
             }
 
+            when (gate.check(task.id, snap, step, blankTicks, remaining())) {
+                GateResult.WAIT -> continue
+                GateResult.RESTART -> {
+                    index = 0
+                    doneRules.clear()
+                    acted = false
+                    located = false
+                    blankTicks = 0
+                    missingTicks = 0
+                    attempts = 0
+                    failedTaps = 0
+                    window.reset()
+                    continue
+                }
+                GateResult.PROCEED -> Unit
+            }
+
             val rawHit = snap.hits.firstOrNull { it.rule.id == step.id }
             // 当配置了「滑动查找 + OCR目标词」时：即使页面特征词(如「已解锁」)命中，但当前屏找不到目标词(target==null)，
             // 也视为当前屏未命中，交给下方 scrollToFindHit 在列表区域内上滑查找！
@@ -1456,8 +1478,8 @@ object AutomationRunner {
                 // 绝不当成正常切页推进或直接结束本台，立刻交给自动回巢导航重接！
                 if (acted) {
                     val strayedOutside = isStationStageEarly && isStrayedOutsideBlacksite(snap.text)
-                    if (strayedOutside && autoHomeAttempts < 2) {
-                        autoHomeAttempts++
+                    if (strayedOutside && gate.attempts < 2) {
+                        gate.attempts++
                         acted = false
                         missingTicks = 0
                         val returned = withTimeoutOrNull(remaining()) { navigateBackToBlacksiteIfNeeded(task.id) } == true
@@ -1469,7 +1491,7 @@ object AutomationRunner {
                             RunLog.record(
                                 RunLog.Kind.TASK,
                                 taskId = task.id,
-                                text = "🧭 检测到执行中途偏离出特勤处，已自动回巢并重置本台重接（第 $autoHomeAttempts/2 次）",
+                                text = "🧭 检测到执行中途偏离出特勤处，已自动回巢并重置本台重接（第 ${gate.attempts}/2 次）",
                             )
                             continue
                         }
@@ -1510,11 +1532,7 @@ object AutomationRunner {
                     if (candidates.isNotEmpty()) {
                         val found = locateAmong(jpeg, profile, steps, candidates, rotationIndex)
                         if (found != null) {
-                            val skippedNames = if (found.first > index) {
-                                steps.subList(index, found.first).joinToString("、") { it.displayName }
-                            } else {
-                                ""
-                            }
+                            reportLookahead(task, profile, steps, index, found)
                             for (k in index until found.first) doneRules.add(steps[k].id)
                             index = found.first
                             acted = false
@@ -1523,31 +1541,6 @@ object AutomationRunner {
                             blankTicks = 0
                             missingTicks = 0
                             located = true
-                            val landed = steps[index]
-                            appContext?.let {
-                                ProgressStore.save(it, ProgressStore.Progress(profile.packageName, task.id, landed.id))
-                            }
-                            val msg = if (skippedNames.isNotBlank()) {
-                                "前瞻跳过未出现的「$skippedNames」，进入第 ${index + 1} 步「${landed.displayName}」"
-                            } else {
-                                "定位到第 ${index + 1} 步「${landed.displayName}」"
-                            }
-                            Log.i(TAG, msg)
-                            RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = landed.id, text = msg, score = found.second.score)
-                            _state.value = _state.value.copy(
-                                taskId = task.id,
-                                taskName = task.name,
-                                stepIndex = index,
-                                totalSteps = steps.size,
-                                stepName = landed.displayName,
-                                stepRuleId = landed.id,
-                                detail = "第 ${index + 1}/${steps.size} 步：${landed.displayName}",
-                                lastScore = found.second.score,
-                                topBrief = found.second.brief(),
-                                needsUser = false,
-                                paused = false,
-                                pauseReason = PauseReason.NONE,
-                            )
                             continue
                         }
                     }
@@ -1560,7 +1553,11 @@ object AutomationRunner {
                     RunLog.record(RunLog.Kind.SCROLL, ruleId = step.id,
                         text = "第 $blankTicks 帧确认列表，开始查找「${step.targetText}」")
                     val scrollRes = withTimeoutOrNull(remaining()) {
-                        executeScrollToFindStep(step, profile, task, stageName, fallbackCraft, snap.lines, jpeg)
+                        try {
+                            executeScrollToFindStep(step, profile, task, stageName, fallbackCraft, snap.lines, jpeg)
+                        } catch (lost: LostStationPage) {
+                            SearchResult.Failed(lost.message.orEmpty())
+                        }
                     }
                     when {
                         scrollRes == null -> {
@@ -1583,9 +1580,11 @@ object AutomationRunner {
                 // 制造台阶段兜底自愈：若连续 6 帧认不到特勤处总览或制造台列表（如误点进干员/仓库/改枪台/市场/商城等任意子页），
                 // 自动触发回巢导航退回大厅并重进特勤处，每阶段最多自愈 2 次防死循环
                 val isStationStageNow = steps.any { it.bindStation.isNotBlank() }
-                if (step.bindRole != "craft_slot" && isStationStageNow && blankTicks == 6 && autoHomeAttempts < 2 && !RunnerPolicy.isGameLoadingText(snap.text)) {
-                    autoHomeAttempts++
-                    val returned = withTimeoutOrNull(remaining()) { navigateBackToBlacksiteIfNeeded(task.id) } == true
+                if (isStationStageNow && blankTicks == 6 && gate.attempts < 2 && !RunnerPolicy.isGameLoadingText(snap.text)) {
+                    gate.attempts++
+                    val returned = withTimeoutOrNull(remaining()) {
+                        navigateBackToBlacksiteIfNeeded(task.id, leaveDetail = step.bindRole == "craft_slot")
+                    } == true
                     if (returned) {
                         index = 0
                         doneRules.clear()
@@ -1596,7 +1595,7 @@ object AutomationRunner {
                         RunLog.record(
                             RunLog.Kind.TASK,
                             taskId = task.id,
-                            text = "🧭 检测到偏离特勤处，已自动回巢导航回总览并重接本台（第 $autoHomeAttempts/2 次）",
+                            text = "🧭 检测到偏离特勤处，已自动回巢导航回总览并重接本台（第 ${gate.attempts}/2 次）",
                         )
                         continue
                     }
@@ -2032,6 +2031,82 @@ object AutomationRunner {
             detail = "「${step.displayName}」连续 $count 次未能点击到目标，已暂停。检查模板/坐标后点「继续自动」或「跳过此步」。",
             taps = taps,
         )
+    }
+
+    private fun reportLookahead(task: Task, profile: AppProfile, steps: List<ScreenRule>,
+                                previous: Int, found: Pair<Int, RuleScore>) {
+        val index = found.first
+        val skippedNames = if (found.first > previous) {
+            steps.subList(previous, found.first).joinToString("、") { it.displayName }
+        } else {
+            ""
+        }
+        val landed = steps[index]
+        appContext?.let {
+            ProgressStore.save(it, ProgressStore.Progress(profile.packageName, task.id, landed.id))
+        }
+        val msg = if (skippedNames.isNotBlank()) {
+            "前瞻跳过未出现的「$skippedNames」，进入第 ${index + 1} 步「${landed.displayName}」"
+        } else {
+            "定位到第 ${index + 1} 步「${landed.displayName}」"
+        }
+        Log.i(TAG, msg)
+        RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = landed.id, text = msg, score = found.second.score)
+        _state.value = _state.value.copy(
+            taskId = task.id,
+            taskName = task.name,
+            stepIndex = index,
+            totalSteps = steps.size,
+            stepName = landed.displayName,
+            stepRuleId = landed.id,
+            detail = "第 ${index + 1}/${steps.size} 步：${landed.displayName}",
+            lastScore = found.second.score,
+            topBrief = found.second.brief(),
+            needsUser = false,
+            paused = false,
+            pauseReason = PauseReason.NONE,
+        )
+    }
+
+    private enum class GateResult { PROCEED, WAIT, RESTART }
+
+    private class StationGate(steps: List<ScreenRule>, var awaitingOverview: Boolean) {
+        val station = steps.firstOrNull { it.bindStation in StationPage.names }?.bindStation
+        var attempts = 0
+        var waitingFrames = 0
+    }
+
+    private suspend fun StationGate.check(taskId: String, snap: Analyzer.Snapshot, step: ScreenRule,
+                                          blankTicks: Int, remainingMs: Long): GateResult {
+        if (station == null || snap.error.isNotBlank()) return GateResult.PROCEED
+        val page = StationPage.read(snap.lines)
+        val route = page.route(station, awaitingOverview, isBlacksiteOverview(snap.lines))
+        if (route == StationPage.Route.CONTINUE) {
+            if (step.bindRole == "craft_slot" && blankTicks == 0 && !page.accepts(station)) {
+                RunLog.record(RunLog.Kind.MATCH, taskId = taskId, ruleId = step.id,
+                    text = "等待${StationPage.names[station]}列表，标题${if (page.station == null) "未确认" else "已确认"}，筛选栏${if (page.hasList) "已确认" else "未确认"}")
+            }
+            return GateResult.PROCEED
+        }
+        if (route == StationPage.Route.WAIT_FOR_OVERVIEW) {
+            awaitingOverview = true
+            if (waitingFrames++ == 0) RunLog.record(RunLog.Kind.TASK, taskId = taskId,
+                text = "等待特勤处总览，目标为${StationPage.names[station]}，当前为${StationPage.names[page.station] ?: "未确认"}，禁止跳步")
+            if (waitingFrames >= 2 && attempts < 2 && (page.station != null || isStrayedOutsideBlacksite(snap.text))) {
+                attempts++
+                awaitingOverview = withTimeoutOrNull(remainingMs) {
+                    navigateBackToBlacksiteIfNeeded(taskId, leaveDetail = true)
+                } != true
+            }
+            if (awaitingOverview) {
+                delay(TICK_MS)
+                return GateResult.WAIT
+            }
+        }
+        awaitingOverview = false
+        waitingFrames = 0
+        RunLog.record(RunLog.Kind.TASK, taskId = taskId, text = "已确认特勤处总览，进入${StationPage.names[station]}")
+        return GateResult.RESTART
     }
 
     private suspend fun locateAmong(
@@ -2487,7 +2562,7 @@ object AutomationRunner {
      * 3. 前后两屏画面变化 <= 2.5% 判定已滑到底，立即停止避免无效空滑；
      * 4. 每屏均记入 RunLog.Kind.SCROLL（页码、最像文字分数、画面变化%），便于日志排查。
      */
-    private val CRAFT_LIST_CROP = floatArrayOf(0.0f, 0.14f, 0.42f, 0.98f)
+    private val CRAFT_LIST_CROP = floatArrayOf(0.0f, 0.0f, 0.42f, 0.98f)
     private val DROPDOWN_HEADER_CROP = floatArrayOf(0.17f, 0.08f, 0.34f, 0.17f)
     private val DROPDOWN_MENU_CROP = floatArrayOf(0.17f, 0.15f, 0.34f, 0.62f)
 
@@ -2617,10 +2692,29 @@ object AutomationRunner {
         }
     }
 
+    private class LostStationPage(message: String) : Exception(message)
+
+    // 页面丢失不等于道具不存在。必须中断整次搜索，不能再点筛选或尝试备选。
+    private fun checkSearchPage(rule: ScreenRule, lines: List<com.xiaoti.auto.ocr.OcrEngine.Line>) {
+        val expected = StationPage.names[rule.bindStation] ?: return
+        if (rule.bindRole != "craft_slot") return
+        val page = StationPage.read(lines)
+        if (!page.accepts(rule.bindStation)) {
+            throw LostStationPage("翻页时未确认${expected}列表，当前标题为${StationPage.names[page.station] ?: "未知"}，已停止查找")
+        }
+    }
+
+    private suspend fun checkSwipePage(rule: ScreenRule) {
+        if (rule.bindRole != "craft_slot" || rule.bindStation !in StationPage.names) return
+        val frame = VirtualScreenClient.grabFrameForOcr(85)
+        checkSearchPage(rule, if (frame == null) emptyList() else ocrCroppedRegion(frame, CRAFT_LIST_CROP))
+    }
+
     /** 快速反向大滑回列表顶部（未启用分类筛选时，顺延备选道具前复位） */
     private suspend fun scrollCraftListBackToTop(rule: ScreenRule) {
         val fastTopRule = rule.copy(scrollStrength = com.xiaoti.auto.rules.ScrollStrength.STRONG)
         repeat(5) {
+            checkSwipePage(rule)
             performDirectedSwipe(fastTopRule, reverse = true)
             delay(180)
         }
@@ -2632,9 +2726,10 @@ object AutomationRunner {
         searchRule: ScreenRule,
         profile: AppProfile,
     ): RuleScore? {
-        val frame = VirtualScreenClient.grabFrameForOcr(90) ?: return null
+        val frame = VirtualScreenClient.grabFrameForOcr(90) ?: throw LostStationPage("未获取到制造列表画面，已停止查找")
         val snap = Analyzer.analyze(frame, profile, listOf(searchRule), ocrCropNorm = CRAFT_LIST_CROP)
         ErrorSnapshotStore.observe(frame, snap.lines.joinToString(" ") { it.text })
+        checkSearchPage(searchRule, snap.lines)
         return snap.hits.firstOrNull {
             it.rule.id == searchRule.id && (searchRule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
         }
@@ -2757,18 +2852,18 @@ object AutomationRunner {
     }
 
     private fun isBlacksiteOverview(lines: List<com.xiaoti.auto.ocr.OcrEngine.Line>): Boolean =
-        com.xiaoti.auto.rules.Similarity.find("升级制造", lines, 0.65f) != null ||
+        !StationPage.read(lines).hasList && (com.xiaoti.auto.rules.Similarity.find("升级制造", lines, 0.65f) != null ||
             (com.xiaoti.auto.rules.Similarity.find("技术中心", lines, 0.65f) != null &&
-                com.xiaoti.auto.rules.Similarity.find("防具台", lines, 0.65f) != null)
+                com.xiaoti.auto.rules.Similarity.find("防具台", lines, 0.65f) != null))
 
     /**
      * 人工接管恢复或中途偏离后的自动回巢导航（参考 MAA 状态路由思路）：
-     * - 已在制造台详情页（全部类型/一键补齐）：首帧直接返回 false，原地衔接继续；
+     * - 人工恢复保留详情页，切换制造台或选品卡住时允许退出已确认的详情；
      * - 已在特勤处总览页（升级制造）：返回 true，重置本台指针从头衔接；
      * - 在大厅（看到「特勤处」）：点击「特勤处」并补检最多 2 帧确认已进入总览页；
      * - 在仓库/交易行等其他二级界面：自动点左上角返回，最多回退 8 步直到回到总览页。
      */
-    private suspend fun navigateBackToBlacksiteIfNeeded(taskId: String): Boolean {
+    private suspend fun navigateBackToBlacksiteIfNeeded(taskId: String, leaveDetail: Boolean = false): Boolean {
         suspend fun grabOcrLines(): List<com.xiaoti.auto.ocr.OcrEngine.Line> {
             val frame = VirtualScreenClient.grabFrameForOcr(85) ?: return emptyList()
             return runCatching {
@@ -2794,7 +2889,7 @@ object AutomationRunner {
                 com.xiaoti.auto.rules.Similarity.find("全部类型", lines, 0.70f) != null ||
                     com.xiaoti.auto.rules.Similarity.find("一键补齐", lines, 0.70f) != null
                 )
-            if (inCraftDetail) return false
+            if (!leaveDetail && (inCraftDetail || StationPage.read(lines).hasList)) return false
 
             val hazardBtn = com.xiaoti.auto.rules.Similarity.find("前往游玩", lines, 0.70f)?.first
             if (hazardBtn != null) {
@@ -2825,6 +2920,11 @@ object AutomationRunner {
                 continue
             }
 
+            // 恢复制造时不在未知页面盲点，等下一帧重新确认。
+            if (leaveDetail && !inCraftDetail && StationPage.read(lines).station == null) {
+                delay(400)
+                continue
+            }
             // 仓库/其他二级界面：点左上角返回键退回上一层
             VirtualScreenClient.tap(0.05f, 0.08f)
             RunLog.record(
@@ -2866,6 +2966,10 @@ object AutomationRunner {
                     if (!bmp.isRecycled) bmp.recycle()
                 }
             }.getOrDefault(emptyList())
+            if (rule.bindStation in StationPage.names && !StationPage.read(ocrLines).accepts(rule.bindStation)) {
+                // 转场时标题可能短暂消失，此帧不补点、不确认成功。
+                continue
+            }
             val detailLines = ocrLines.filter { it.nx in 0.28f..0.95f && it.ny in 0.05f..0.36f }
             val verified = com.xiaoti.auto.rules.Similarity.findCraft(wanted, detailLines, 0.72f)
             if (verified != null) {
@@ -2958,6 +3062,7 @@ object AutomationRunner {
         if (remembered in 1..rounds) {
             RunLog.record(RunLog.Kind.SCROLL, ruleId = rule.id, text = "${rule.displayName} · 位置记忆：直奔第 $remembered 屏")
             repeat(remembered) {
+                checkSwipePage(rule)
                 performDirectedSwipe(rule, reverse = false)
                 delay(240)
             }
@@ -2965,6 +3070,7 @@ object AutomationRunner {
             val jpeg = VirtualScreenClient.grabFrameForOcr(90)
             if (jpeg != null) {
                 val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
+                checkSearchPage(rule, snap.lines)
                 ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
                 val hit = snap.hits.firstOrNull {
                     it.rule.id == rule.id && (rule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
@@ -2976,6 +3082,7 @@ object AutomationRunner {
             }
             ctx?.let { ProgressStore.clearScrollPos(it, profile.packageName, scrollCacheKey) }
             repeat(remembered + 1) {
+                checkSwipePage(rule)
                 performDirectedSwipe(rule, reverse = true)
                 delay(180)
             }
@@ -2984,14 +3091,20 @@ object AutomationRunner {
 
         var prevJpeg = VirtualScreenClient.grabFrameForOcr(75)
         var prevOcrTexts = extractScrollTexts(initialOcrLines)
+        checkSwipePage(rule)
         for (page in 1..rounds) {
             performDirectedSwipe(rule, reverse = false)
             delay(280)
-            val jpeg = VirtualScreenClient.grabFrameForOcr(90) ?: continue
+            val jpeg = VirtualScreenClient.grabFrameForOcr(90)
+            if (jpeg == null) {
+                checkSearchPage(rule, emptyList())
+                continue
+            }
             val diffPct = computeFrameDiffPercent(prevJpeg, jpeg, rule)
             prevJpeg = jpeg
             val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
             ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
+            checkSearchPage(rule, snap.lines)
             val currOcrTexts = extractScrollTexts(snap.lines)
             val ocrOverlap = RunnerPolicy.ocrLineOverlapRatio(prevOcrTexts, currOcrTexts)
             prevOcrTexts = currOcrTexts

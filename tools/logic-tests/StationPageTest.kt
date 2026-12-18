@@ -1,0 +1,46 @@
+import android.graphics.Rect
+import com.xiaoti.auto.ocr.OcrEngine.Line
+import com.xiaoti.auto.rules.*
+
+fun main() {
+    fun line(s: String, y: Float, x: Float = 0.12f) = Line(s, Rect(), x, y)
+    val scope = "灵眼3/7弹道计算狙击镜"
+    val ammo = "7.62x51mm M62"
+    val names = listOf("技术中心", "工作台", "制药台", "防具台")
+    val rules = listOf("tech", "workbench", "pharmacy", "armor").map {
+        ScreenRule(it, bindStation = it, bindRole = "craft_slot", screenText = listOf("全部类型"),
+            targetText = if (it == "tech") scope else ammo, scrollToFind = true)
+    }
+    fun hits(lines: List<Line>) = Matcher.hits(rules, lines, 0.7f)
+    val bar = listOf(line("价格", .12f), line("已解锁", .19f), line("品质 |全部型", .12f))
+    val tech = listOf(line("人技术中心", .05f), line(scope, .29f)) + bar
+    check(hits(tech).single().target?.text == scope)
+    check(hits(tech + line(ammo, .39f)).single().rule.id == "tech")
+    check(hits(bar + line(ammo, .3f)).isEmpty())
+    check(hits(tech + line("工作台", .06f)).isEmpty())
+    check(hits(bar + line("工作台", .45f)).isEmpty())
+    check(hits(bar + line("工作台", .08f, .72f)).isEmpty())
+    check(hits(listOf(line("工作台", .06f), line("生产", .8f))).isEmpty())
+    check(hits(listOf(line("全部类型", .12f))).isEmpty())
+    for ((i, name) in names.withIndex()) {
+        val head = listOf(line("<$name", .05f))
+        check(hits(head + line("全部类型", .12f)).single().rule.id == rules[i].id)
+        check(hits(head + bar).single().rule.id == rules[i].id)
+        check(hits(head + bar.take(2)).single().rule.id == rules[i].id)
+    }
+    val work = listOf(line("工作台", .05f), line(ammo, .35f)) + bar
+    check(hits(work).single().target?.text == ammo)
+    val filtered = rules[1].copy(screenText = listOf(ammo))
+    check(!Matcher.score(filtered, tech + line(ammo, .35f), .7f).matched)
+    check(Matcher.score(filtered, work, .7f).target?.text == ammo)
+    val old = StationPage.read(tech)
+    val next = StationPage.read(work)
+    val unknown = StationPage.read(emptyList())
+    check(old.route("workbench", false, false) == StationPage.Route.WAIT_FOR_OVERVIEW)
+    check(old.route("workbench", true, true) == StationPage.Route.WAIT_FOR_OVERVIEW)
+    check(next.route("workbench", true, false) == StationPage.Route.WAIT_FOR_OVERVIEW)
+    check(unknown.route("workbench", true, false) == StationPage.Route.WAIT_FOR_OVERVIEW)
+    check(unknown.route("workbench", true, true) == StationPage.Route.RESTART)
+    check(next.route("workbench", false, false) == StationPage.Route.CONTINUE)
+    println("StationPageTest passed")
+}

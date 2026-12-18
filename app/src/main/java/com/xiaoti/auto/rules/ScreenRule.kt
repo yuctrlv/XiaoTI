@@ -306,6 +306,12 @@ object Matcher {
             }
         }
 
+        // 正常识别、前瞻和滚动共用这道检查，不能仅凭通用筛选按钮跨台命中。
+        val stationSlot = rule.bindRole == "craft_slot" && rule.bindStation in StationPage.names
+        if (stationSlot && !StationPage.read(rawLines).accepts(rule.bindStation)) {
+            return RuleScore(rule, 0f, 0f, 0, 1, 0f, null, null)
+        }
+
         val cleanTargetPool = if (rule.useTargetRoi) {
             lines.filter {
                 it.nx in rule.targetRoiLeft..rule.targetRoiRight &&
@@ -374,6 +380,11 @@ object Matcher {
                 hitBoxRight = if (hasBox) (template.bestRight / fw).coerceIn(0f, 1f) else -1f,
                 hitBoxBottom = if (hasBox) (template.bestBottom / fh).coerceIn(0f, 1f) else -1f,
             )
+        }
+
+        // 默认选品规则只负责确认列表。筛选后使用道具名的搜索规则仍须实际命中道具。
+        if (stationSlot && rule.screenText == listOf("全部类型")) {
+            return RuleScore(rule, 1f, 1f, 1, 1, 1f, null, findTarget(rule.targetText))
         }
 
         val words = rule.screenText.filter { it.isNotBlank() }
