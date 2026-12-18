@@ -51,6 +51,10 @@ object AccountSwitcher {
 
         var taps = 0
         var needLogoutFirst = false
+        if (targetAccount.cnUid.isNotBlank() && !AccountSwitchPolicy.isCompleteUid(targetAccount.cnUid)) {
+            return SwitchResult.Failed("「${targetAccount.displayName}」绑定的 UID 不完整，请先在多账号管理中核对", 0)
+        }
+        var samples = AccountSwitchPolicy.UidSamples()
         var pickedFromList = false
         var lastActionKey = ""
         var sameActionCount = 0
@@ -69,12 +73,13 @@ object AccountSwitcher {
                 return SwitchResult.Failed(msg, taps)
             }
 
-            val bmp = acquireFrameBitmap()
-            if (bmp == null) {
+            val frame = acquireFrameBitmap()
+            if (frame == null) {
                 delay(STEP_POLL_MS)
                 continue
             }
 
+            val (frameId, bmp) = frame
             val report = try {
                 AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
             } finally {
@@ -83,22 +88,33 @@ object AccountSwitcher {
 
             if (isCancelled()) break
             val det = report.detection
+            if (det.screen != AccountScreen.GAME_LOBBY) samples = AccountSwitchPolicy.UidSamples()
             when (det.screen) {
                 AccountScreen.GAME_LOBBY -> {
-                    val uid = report.cnUid
+                    val uid = samples.accept(frameId, report.cnUid)
+                    if (uid == null) {
+                        if (samples.attempts >= 6) {
+                            val reason = "大厅 UID 未能连续两帧读到一致的完整号码，已停止核对"
+                            RunLog.record(RunLog.Kind.SYS, text = reason)
+                            return SwitchResult.Failed(reason, taps)
+                        }
+                        onStatus("正在复核大厅 UID（${samples.attempts}/6）")
+                        delay(STEP_POLL_MS)
+                        continue
+                    }
                     val outcome = AccountProfilePolicy.verifyLoggedInUid(targetAccount, uid)
                     when {
                         // 刚选完号进大厅、或一开始就恰好在目标号上
                         !needLogoutFirst && outcome == UidVerifyOutcome.MATCHED -> {
-                            val okMsg = "账号核对通过：「${targetAccount.displayName}」（UID ${uid.orEmpty()}）"
+                            val okMsg = "账号核对通过：「${targetAccount.displayName}」（UID ${uid}）"
                             AccountStore.setActiveAccount(appCtx, targetAccount.id)
                             RunLog.record(RunLog.Kind.TASK, text = "✅ $okMsg")
                             onStatus(okMsg)
-                            return SwitchResult.Success(okMsg, taps, uid.orEmpty())
+                            return SwitchResult.Success(okMsg, taps, uid)
                         }
 
                         !needLogoutFirst && outcome == UidVerifyOutcome.FIRST_BIND_NEEDED && pickedFromList -> {
-                            val cleanUid = uid.orEmpty()
+                            val cleanUid = uid
                             when (val bindRes = AccountStore.bindCnUid(appCtx, targetAccount.id, cleanUid)) {
                                 is BindUidResult.Bound -> {
                                     AccountStore.setActiveAccount(appCtx, targetAccount.id)
@@ -121,19 +137,9 @@ object AccountSwitcher {
 
                         // 选完号登录后核对出明显不匹配：防误操作，直接中止
                         pickedFromList && outcome == UidVerifyOutcome.MISMATCH -> {
-                            val err = "切号后 UID 核对不匹配，已停止\n绑定 UID：${targetAccount.cnUid}\n识别 UID：${uid.orEmpty()}"
+                            val err = "切号后 UID 核对不匹配，已停止\n绑定 UID：${targetAccount.cnUid}\n识别 UID：${uid}"
                             RunLog.record(RunLog.Kind.SYS, text = "❌ $err")
                             return SwitchResult.Failed(err, taps)
-                        }
-
-                        // 刚选完号进大厅但这一帧左下角 UID 没读清：稍等再读一次，最多等 3 帧
-                        pickedFromList && outcome == UidVerifyOutcome.UNREADABLE -> {
-                            sameActionCount++
-                            if (sameActionCount >= 4) {
-                                return SwitchResult.Failed("无法核对大厅 UID，停止切号", taps)
-                            }
-                            delay(STEP_POLL_MS)
-                            continue
                         }
 
                         // 当前在大厅但不是目标号（或目标号未绑定且还没走过切号列表）：点右上角「设置」准备退出登录
@@ -357,10 +363,13 @@ object AccountSwitcher {
         VirtualScreenClient.tap(hx, hy)
     }
 
-    private fun acquireFrameBitmap(): Bitmap? {
-        VirtualScreenClient.grabLatestBitmap()?.let { return it }
+    private fun acquireFrameBitmap(): Pair<Long, Bitmap>? {
+        VirtualScreenClient.grabNumberedFrame()?.let { return it }
         val jpeg = VirtualScreenClient.grabFrameForOcr() ?: return null
         if (jpeg.isEmpty()) return null
-        return runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
+        return runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()?.let {
+            // 远端截图无帧序号，重复 JPEG 不计作下一帧。
+            (Long.MIN_VALUE + jpeg.contentHashCode().toUInt().toLong()) to it
+        }
     }
 }

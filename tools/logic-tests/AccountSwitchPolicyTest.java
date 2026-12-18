@@ -219,6 +219,23 @@ public class AccountSwitchPolicyTest {
             confirmDet.getScreen() == AccountScreen.LOGOUT_CONFIRM
                 && confirmDet.target(AccountSwitchPolicy.KEY_CONFIRM) != null);
 
+        String uid = "123456789012345678901";
+        String typo = "123456789012345678902";
+        check("truncated UID is rejected", P.parseCnUid(Collections.singletonList("CN UID:1234567890123")) == null);
+        check("timestamp glued to UID is not an identifier",
+            P.parseCnUid(Collections.singletonList("CN UID:" + uid + "202612161442")) == null);
+        check("full labelled UID survives without timestamp", uid.equals(P.parseCnUid(Collections.singletonList("CN UID:" + uid))));
+        check("conflicting readings rejected", P.parseCnUid(Arrays.asList("UID:" + uid, "UID:" + typo)) == null);
+        check("shorter label ignored when full UID available",
+            uid.equals(P.parseCnUid(Arrays.asList("UID:1234567890123", uid + "_202612161442"))));
+        AccountSwitchPolicy.UidSamples votes = new AccountSwitchPolicy.UidSamples();
+        check("one bad observation never decides", votes.accept(1, typo) == null && votes.accept(2, uid) == null);
+        check("cached frame does not confirm", votes.accept(2, uid) == null && votes.getAttempts() == 2);
+        check("second fresh reading confirms", uid.equals(votes.accept(3, uid)));
+        check("invalid observations reset confirmation", votes.accept(4, null) == null && votes.accept(5, uid) == null);
+        check("two consistent different readings can be checked as a mismatch",
+            votes.accept(6, typo) == null && typo.equals(votes.accept(7, typo)));
+
         // ── 9. 多号档案合并、CN UID 冲突拦截、核对与脱敏 ──
         AccountProfilePolicy M = AccountProfilePolicy.INSTANCE;
         AccountProfile oldAcc = new AccountProfile(
@@ -238,6 +255,11 @@ public class AccountSwitchPolicyTest {
                 && "200020002".equals(merged.get(1).getQqNumber())
                 && "测试小号B".equals(merged.get(1).getNickname()));
 
+        check("cannot bind truncated UID",
+            M.bindCnUid(merged, "qq_200020002", "1234567890123") instanceof BindUidResult.NotFound);
+        check("correction changes only target UID",
+            ((BindUidResult.Bound) M.bindCnUid(merged, merged.get(0).getId(), uid))
+                .getUpdatedAccounts().get(1).equals(merged.get(1)));
         BindUidResult conflictRes = M.bindCnUid(merged, "qq_200020002", "11112222333344445555");
         check("bindCnUid blocks duplicate UID binding across different accounts",
             conflictRes instanceof BindUidResult.Conflict);

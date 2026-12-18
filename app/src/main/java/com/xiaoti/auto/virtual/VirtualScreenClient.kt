@@ -90,6 +90,7 @@ object VirtualScreenClient {
     private var fullFrameRot: Int = Surface.ROTATION_0
     private var scratchBuf: ByteBuffer? = null
     private var hasLocalFrame: Boolean = false
+    private var frameSequence = 0L
     private var lastPumpAt: Long = 0L
     @Volatile
     private var pumpScheduled: Boolean = false
@@ -347,6 +348,7 @@ object VirtualScreenClient {
                     bmp.copyPixelsFromBuffer(scratch)
                 }
                 fullFrameRot = rot
+                frameSequence++
                 hasLocalFrame = true
                 curLandscape = isLandscapeFor(bufferWidth, bufferHeight, rot)
 
@@ -375,7 +377,9 @@ object VirtualScreenClient {
     }
 
     /** 零 IPC 直接从本进程拿原尺寸扶正 Bitmap（调用方用完负责 recycle） */
-    fun grabLatestBitmap(): Bitmap? {
+    fun grabLatestBitmap(): Bitmap? = grabNumberedFrame()?.second
+
+    fun grabNumberedFrame(): Pair<Long, Bitmap>? {
         if (!usingLocalSurface) return null
         // 尽量顺手拉一下最新帧，确保画面不滞后
         drainLatestFrame()
@@ -384,7 +388,7 @@ object VirtualScreenClient {
             if (!hasLocalFrame || bmp == null || bmp.isRecycled) {
                 null
             } else {
-                renderUpright(bmp, bufferWidth, bufferHeight, fullFrameRot, maxShortSide = 0)
+                frameSequence to renderUpright(bmp, bufferWidth, bufferHeight, fullFrameRot, maxShortSide = 0)
             }
         }
     }

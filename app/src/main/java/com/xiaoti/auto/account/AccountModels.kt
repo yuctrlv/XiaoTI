@@ -151,7 +151,7 @@ object AccountProfilePolicy {
         rawCnUid: String,
     ): BindUidResult {
         val cleanUid = rawCnUid.trim()
-        if (cleanUid.length < 8) {
+        if (!AccountSwitchPolicy.isCompleteUid(cleanUid)) {
             return BindUidResult.NotFound("CN UID 格式无效")
         }
         val target = accounts.firstOrNull { it.id == targetAccountId }
@@ -170,7 +170,7 @@ object AccountProfilePolicy {
     /** 核对登录进游戏后的 CN UID 是否与预期账号一致 */
     fun verifyLoggedInUid(expected: AccountProfile, detectedCnUid: String?): UidVerifyOutcome {
         val clean = detectedCnUid?.trim().orEmpty()
-        if (clean.length < 8) return UidVerifyOutcome.UNREADABLE
+        if (!AccountSwitchPolicy.isCompleteUid(clean)) return UidVerifyOutcome.UNREADABLE
         if (expected.cnUid.isBlank()) return UidVerifyOutcome.FIRST_BIND_NEEDED
         return if (expected.cnUid == clean) UidVerifyOutcome.MATCHED else UidVerifyOutcome.MISMATCH
     }

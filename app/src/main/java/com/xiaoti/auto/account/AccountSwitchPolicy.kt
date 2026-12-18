@@ -116,7 +116,11 @@ object AccountSwitchPolicy {
     private val WHITESPACE_RE = Regex("\\s+")
     private val EDGE_NOISE_RE = Regex("^[^\\u4e00-\\u9fffa-zA-Z0-9]+|[^\\u4e00-\\u9fffa-zA-Z0-9]+$")
     private val QQ_DIGITS_RE = Regex("\\d{5,12}")
-    private val CN_UID_RE = Regex("(?:CN\\s*)?UID[:：\\s]*([0-9]{8,28})(?:[._\\-\\s][0-9]+)?", RegexOption.IGNORE_CASE)
+    // 只接受有明确结束边界的完整号码，避免把时间戳或截断的前半段当作 UID。
+    private val stampedUid = Regex("""(?<![0-9])([0-9]{20,21})[._\- ]+20[0-9]{10}(?![0-9])""")
+    private val labelledUid = Regex("""(?:CN *)?UID[:： ]*([0-9]{20,21})""", RegexOption.IGNORE_CASE)
+    private val uidDigits = Regex("[0-9]{20,21}")
+    fun isCompleteUid(value: String): Boolean = uidDigits.matches(value)
 
     /** 规范化文本：去空白、剥离按钮边框噪声符号、统一常见繁简字与小写 */
     internal fun normalize(raw: String): String {
@@ -486,21 +490,31 @@ object AccountSwitchPolicy {
      * 例：`CN UID:123456789012345678901_202612161442` → `123456789012345678901`。
      */
     fun parseCnUid(lines: List<String>): String? {
-        for (raw in lines) {
-            val cleaned = raw.trim()
-            if (cleaned.isEmpty()) continue
-            val m = CN_UID_RE.find(cleaned)
-            if (m != null) {
-                return m.groupValues[1]
-            }
+        val candidates = mutableSetOf<String>()
+        for (line in lines) {
+            val text = line.trim().replace('＿', '_').replace('．', '.')
+            for (match in stampedUid.findAll(text)) candidates.add(match.groupValues[1])
+            labelledUid.matchEntire(text)?.let { candidates.add(it.groupValues[1]) }
         }
-        // 兜底：若 `CN UID:` 标签被截断，仅识别出 `数字_12位时间戳` 或 `数字.12位时间戳` 格式，也能稳健提取前半段
-        val fallbackRe = Regex("([0-9]{12,28})[._\\-]20[0-9]{10}")
-        for (raw in lines) {
-            val m = fallbackRe.find(raw.replace(" ", ""))
-            if (m != null) return m.groupValues[1]
+        return candidates.singleOrNull()
+    }
+
+    /** 同一帧不重复投票。离开大厅或切换账号时丢弃之前的证据。 */
+    class UidSamples {
+        private var lastFrame: Long? = null
+        private var previous: String? = null
+        var attempts = 0
+            private set
+
+        fun accept(frame: Long, value: String?): String? {
+            if (frame == lastFrame) return null
+            lastFrame = frame
+            attempts++
+            val current = value?.takeIf { isCompleteUid(it) }
+            val confirmed = current?.takeIf { it == previous }
+            previous = current
+            return confirmed
         }
-        return null
     }
 
     /**

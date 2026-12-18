@@ -96,7 +96,13 @@ object AccountSwitchVision {
             }
 
             AccountScreen.GAME_LOBBY, AccountScreen.GAME_SETTINGS -> {
-                val uid = if (readCnUidIfLoggedIn) recognizeCnUid(bitmap) else null
+                val uid = if (readCnUidIfLoggedIn) {
+                    val crop = AccountSwitchPolicy.computeCnUidCropRect()
+                    val raw = fullBoxes.filter { it.cy >= crop.top && it.cx <= crop.right }
+                    val full = AccountSwitchPolicy.parseCnUid(raw.map { it.text })
+                    val zoom = recognizeCnUid(bitmap)
+                    listOfNotNull(full, zoom).distinct().singleOrNull()
+                } else null
                 FrameReport(detection = detection, cnUid = uid)
             }
 

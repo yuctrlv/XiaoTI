@@ -25,6 +25,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xiaoti.auto.account.AccountProfile
+import com.xiaoti.auto.account.AccountSwitchPolicy
+import com.xiaoti.auto.account.BindUidResult
+import com.xiaoti.auto.automation.AutomationRunner
 import com.xiaoti.auto.account.AccountProfilePolicy
 import com.xiaoti.auto.account.AccountRecorder
 import com.xiaoti.auto.account.AccountStore
@@ -51,6 +54,8 @@ fun MultiAccountSubPage() {
     var manualQq by remember { mutableStateOf("") }
     var manualNick by remember { mutableStateOf("") }
     var showManualAdd by remember { mutableStateOf(false) }
+    val runner by AutomationRunner.state.collectAsState()
+    var editUid by remember { mutableStateOf<AccountProfile?>(null) }
     var deleteTarget by remember { mutableStateOf<AccountProfile?>(null) }
 
     LspSectionHeader("轮换开关")
@@ -196,6 +201,16 @@ fun MultiAccountSubPage() {
                         "UID：${acc.cnUid.ifBlank { "首次自动绑定" }}",
                         fontSize = 13.sp, color = c.onSurface,
                     )
+                    if (acc.cnUid.isNotBlank()) {
+                        val invalid = !AccountSwitchPolicy.isCompleteUid(acc.cnUid)
+                        LspButton(
+                            text = if (invalid) "UID 不完整，点此修正" else "核对并修改 UID",
+                            kind = LspButtonKind.OUTLINED,
+                            enabled = !rec.running && !runner.running,
+                            height = 34.dp, fontSize = 12,
+                            onClick = { editUid = acc },
+                        )
+                    }
                 }
             }
         }
@@ -248,6 +263,55 @@ fun MultiAccountSubPage() {
     }
 
     Spacer(Modifier.height(24.dp))
+
+    editUid?.let { target ->
+        var number by remember(target.id) { mutableStateOf("") }
+        var confirm by remember(target.id) { mutableStateOf(false) }
+        val canSave = !rec.running && !runner.running && number != target.cnUid &&
+            AccountSwitchPolicy.isCompleteUid(number)
+        LspDialog(onDismissRequest = { editUid = null }) {
+            Text("核对 UID · ${target.displayName}", fontWeight = FontWeight.Bold, color = c.onSurface)
+            Text("原绑定  ${target.cnUid}", fontSize = 13.sp, color = c.onSurfaceVariant)
+            if (confirm) {
+                Text("新绑定  $number", fontSize = 14.sp, color = c.onSurface)
+                Text("请与游戏画面逐位核对。只更新绑定，不切号，不改变制造配置和倒计时。",
+                    fontSize = 12.sp, color = c.onSurfaceVariant)
+            } else {
+                LspTextField(
+                    value = number,
+                    onValueChange = { number = it.trim() },
+                    label = "输入游戏左下角完整 UID，不含时间戳",
+                    placeholder = "20 或 21 位数字",
+                    numeric = true,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LspButton(if (confirm) "返回" else "取消", kind = LspButtonKind.OUTLINED,
+                    modifier = Modifier.weight(1f),
+                    onClick = { if (confirm) confirm = false else editUid = null })
+                LspButton(if (confirm) "确认修正" else "下一步", enabled = canSave,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        if (!confirm) {
+                            confirm = true
+                        } else if (!AutomationRunner.isRunning() && !AccountRecorder.state.value.running &&
+                            AccountStore.state.value.findById(target.id)?.cnUid == target.cnUid) {
+                            val result = AccountStore.bindCnUid(context, target.id, number)
+                            val message = when (result) {
+                                is BindUidResult.Bound -> "已更新 UID"
+                                is BindUidResult.Conflict -> "该 UID 已绑定其他账号"
+                                is BindUidResult.NotFound -> result.reason
+                            }
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                            if (result is BindUidResult.Bound) editUid = null
+                        } else {
+                            Toast.makeText(context, "账号状态有变化，请重新核对", Toast.LENGTH_SHORT).show()
+                            editUid = null
+                        }
+                    })
+            }
+        }
+    }
 
     deleteTarget?.let { target ->
         LspConfirmDialog(
