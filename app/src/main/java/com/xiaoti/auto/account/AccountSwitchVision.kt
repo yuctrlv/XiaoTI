@@ -170,7 +170,12 @@ object AccountSwitchVision {
     suspend fun recognizeCnUid(bitmap: Bitmap): String? {
         val cropRect = AccountSwitchPolicy.computeCnUidCropRect()
         val cropBoxes = recognizeCroppedScaled(bitmap, cropRect, ZOOM_SCALE)
-        return AccountSwitchPolicy.parseCnUid(cropBoxes.map { it.text })
+        val lines = cropBoxes.map { it.text }
+        AccountSwitchPolicy.parseCnUid(lines)?.let { return it }
+        // 限定左下角文本带，减少底栏按钮、延迟图标和背景的干扰。
+        val strip = NormRect(0.085f, 0.968f, 0.36f, 1f)
+        val detail = recognizeCroppedScaled(bitmap, strip, 4).map { it.text }
+        return AccountSwitchPolicy.parseCnUid(detail)
     }
 
     private suspend fun recognizeCroppedScaled(

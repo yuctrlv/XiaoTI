@@ -173,6 +173,13 @@ public class AccountSwitchPolicyTest {
         check("game lobby classified with top-right settings target",
             lobbyDet.getScreen() == AccountScreen.GAME_LOBBY
                 && lobbyDet.target(AccountSwitchPolicy.KEY_SETTINGS) != null);
+        List<OcrBox> partialLobby = Arrays.asList(
+            box("仓库", 0.02f, 0.90f, 0.05f, 0.95f),
+            box("交易行", 0.16f, 0.90f, 0.23f, 0.95f), lobbyBoxes.get(1));
+        check("missing blacksite can use two bottom anchors with deploy button",
+            P.classifyScreen(partialLobby).getScreen() == AccountScreen.GAME_LOBBY);
+        check("one bottom anchor is insufficient",
+            P.classifyScreen(partialLobby.subList(1,3)).getScreen() != AccountScreen.GAME_LOBBY);
         check("CN UID strips trailing timestamp suffix",
             "123456789012345678901".equals(
                 P.parseCnUid(Collections.singletonList("CN UID:123456789012345678901_202612161442"))));
@@ -225,6 +232,23 @@ public class AccountSwitchPolicyTest {
         check("timestamp glued to UID is not an identifier",
             P.parseCnUid(Collections.singletonList("CN UID:" + uid + "202612161442")) == null);
         check("full labelled UID survives without timestamp", uid.equals(P.parseCnUid(Collections.singletonList("CN UID:" + uid))));
+        check("labelled UID survives missing timestamp digit",
+            uid.equals(P.parseCnUid(Collections.singletonList("CN UID:" + uid + " 20261218142"))));
+        check("letters in UID itself are never repaired",
+            P.parseCnUid(Collections.singletonList("CN UID:1234567890123456789O 202612181402")) == null);
+        check("13 digits followed by OCR letter cannot be treated as complete",
+            P.parseCnUid(Collections.singletonList("CN UID:1234567890123e5678901 202612181404")) == null);
+        check("20 digit UID survives 11 digit suffix",
+            "12345678901234567890".equals(P.parseCnUid(Collections.singletonList("CN UID:12345678901234567890 20261218140"))));
+        check("settings verification requires exact full UID after selection",
+            P.settingsDecision(uid, typo, true) == AccountSwitchPolicy.SettingsDecision.STOP &&
+            P.settingsDecision(uid, uid, true) == AccountSwitchPolicy.SettingsDecision.RETURN_TO_LOBBY);
+        check("initial other account can switch only before selection",
+            P.settingsDecision(uid, typo, false) == AccountSwitchPolicy.SettingsDecision.SWITCH);
+        check("first bind requires deliberate selection and valid reading",
+            P.settingsDecision("", uid, false) == AccountSwitchPolicy.SettingsDecision.SWITCH &&
+            P.settingsDecision("", uid, true) == AccountSwitchPolicy.SettingsDecision.RETURN_TO_LOBBY &&
+            P.settingsDecision("", "123", true) == AccountSwitchPolicy.SettingsDecision.STOP);
         check("conflicting readings rejected", P.parseCnUid(Arrays.asList("UID:" + uid, "UID:" + typo)) == null);
         check("shorter label ignored when full UID available",
             uid.equals(P.parseCnUid(Arrays.asList("UID:1234567890123", uid + "_202612161442"))));

@@ -118,7 +118,7 @@ object AccountSwitchPolicy {
     private val QQ_DIGITS_RE = Regex("\\d{5,12}")
     // 只接受有明确结束边界的完整号码，避免把时间戳或截断的前半段当作 UID。
     private val stampedUid = Regex("""(?<![0-9])([0-9]{20,21})[._\- ]+20[0-9]{10}(?![0-9])""")
-    private val labelledUid = Regex("""(?:CN *)?UID[:： ]*([0-9]{20,21})""", RegexOption.IGNORE_CASE)
+    private val labelledUid = Regex("""(?:CN *)?UID[:： ]*([0-9]{20,21})(?:[._ -]+[0-9OolI]{9,14})?""", RegexOption.IGNORE_CASE)
     private val uidDigits = Regex("[0-9]{20,21}")
     fun isCompleteUid(value: String): Boolean = uidDigits.matches(value)
 
@@ -273,7 +273,12 @@ object AccountSwitchPolicy {
         // 7. 游戏大厅页（特勤处 + 行前备战 + 右上角设置）
         val hasBlacksite = hasAnyText(boxes, "特勤处")
         val hasDeploy = hasAnyText(boxes, "行前备战", "烽火地带", "改枪台", "交易行")
-        if (hasBlacksite && hasDeploy) {
+        // 底栏小字可能漏掉特勤处。仅在底栏多个独立导航项和右下角按钮同时出现时补判。
+        val bottomMenu = boxes.filter { it.cy > 0.83f && it.cx < 0.6f }
+        val lobbyNavCount = listOf("仓库", "部门", "交易行", "特战干员", "改枪台")
+            .count { hasAnyText(bottomMenu, it) }
+        val deployButton = boxes.any { it.cx > 0.70f && it.cy > 0.72f && normalize(it.text).contains("行前备战") }
+        if ((hasBlacksite && hasDeploy) || (deployButton && lobbyNavCount >= 2)) {
             val settingsBox = boxes.firstOrNull {
                 normalize(it.text) == "设置" && it.cx >= 0.88f && it.cy <= 0.16f
             }
@@ -497,6 +502,15 @@ object AccountSwitchPolicy {
             labelledUid.matchEntire(text)?.let { candidates.add(it.groupValues[1]) }
         }
         return candidates.singleOrNull()
+    }
+
+    enum class SettingsDecision { RETURN_TO_LOBBY, SWITCH, STOP }
+
+    fun settingsDecision(expected: String, observed: String, picked: Boolean): SettingsDecision = when {
+        !isCompleteUid(observed) -> SettingsDecision.STOP
+        expected == observed || (expected.isBlank() && picked) -> SettingsDecision.RETURN_TO_LOBBY
+        picked -> SettingsDecision.STOP
+        else -> SettingsDecision.SWITCH
     }
 
     /** 同一帧不重复投票。离开大厅或切换账号时丢弃之前的证据。 */

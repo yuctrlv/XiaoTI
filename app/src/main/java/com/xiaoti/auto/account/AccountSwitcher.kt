@@ -50,7 +50,9 @@ object AccountSwitcher {
         val startMs = System.currentTimeMillis()
 
         var taps = 0
-        var needLogoutFirst = false
+        var previousScreen: AccountScreen? = null
+        var returningUid: String? = null
+        var returnChecks = 0
         if (targetAccount.cnUid.isNotBlank() && !AccountSwitchPolicy.isCompleteUid(targetAccount.cnUid)) {
             return SwitchResult.Failed("「${targetAccount.displayName}」绑定的 UID 不完整，请先在多账号管理中核对", 0)
         }
@@ -88,24 +90,28 @@ object AccountSwitcher {
 
             if (isCancelled()) break
             val det = report.detection
-            if (det.screen != AccountScreen.GAME_LOBBY) samples = AccountSwitchPolicy.UidSamples()
+            if (det.screen != previousScreen) samples = AccountSwitchPolicy.UidSamples()
+            previousScreen = det.screen
+            // 设置页核验后只允许直接返回大厅，不跨过登录、切号等页面复用结果。
+            if (returningUid != null && det.screen != AccountScreen.GAME_LOBBY) {
+                if (++returnChecks > 4 || (det.screen != AccountScreen.GAME_SETTINGS && det.screen != AccountScreen.UNKNOWN)) {
+                    return SwitchResult.Failed("核验后没有直接回到大厅，已停止", taps)
+                }
+                delay(STEP_POLL_MS)
+                continue
+            }
             when (det.screen) {
                 AccountScreen.GAME_LOBBY -> {
-                    val uid = samples.accept(frameId, report.cnUid)
-                    if (uid == null) {
-                        if (samples.attempts >= 6) {
-                            val reason = "大厅 UID 未能连续两帧读到一致的完整号码，已停止核对"
-                            RunLog.record(RunLog.Kind.SYS, text = reason)
-                            return SwitchResult.Failed(reason, taps)
-                        }
-                        onStatus("正在复核大厅 UID（${samples.attempts}/6）")
+                    val uid = returningUid ?: samples.accept(frameId, report.cnUid)
+                    if (uid == null && samples.attempts < 3) {
+                        onStatus("正在复核大厅 UID（${samples.attempts}/3）")
                         delay(STEP_POLL_MS)
                         continue
                     }
                     val outcome = AccountProfilePolicy.verifyLoggedInUid(targetAccount, uid)
                     when {
                         // 刚选完号进大厅、或一开始就恰好在目标号上
-                        !needLogoutFirst && outcome == UidVerifyOutcome.MATCHED -> {
+                        uid != null && outcome == UidVerifyOutcome.MATCHED -> {
                             val okMsg = "账号核对通过：「${targetAccount.displayName}」（UID ${uid}）"
                             AccountStore.setActiveAccount(appCtx, targetAccount.id)
                             RunLog.record(RunLog.Kind.TASK, text = "✅ $okMsg")
@@ -113,8 +119,8 @@ object AccountSwitcher {
                             return SwitchResult.Success(okMsg, taps, uid)
                         }
 
-                        !needLogoutFirst && outcome == UidVerifyOutcome.FIRST_BIND_NEEDED && pickedFromList -> {
-                            val cleanUid = uid
+                        returningUid != null && outcome == UidVerifyOutcome.FIRST_BIND_NEEDED && pickedFromList -> {
+                            val cleanUid = returningUid
                             when (val bindRes = AccountStore.bindCnUid(appCtx, targetAccount.id, cleanUid)) {
                                 is BindUidResult.Bound -> {
                                     AccountStore.setActiveAccount(appCtx, targetAccount.id)
@@ -135,16 +141,8 @@ object AccountSwitcher {
                             }
                         }
 
-                        // 选完号登录后核对出明显不匹配：防误操作，直接中止
-                        pickedFromList && outcome == UidVerifyOutcome.MISMATCH -> {
-                            val err = "切号后 UID 核对不匹配，已停止\n绑定 UID：${targetAccount.cnUid}\n识别 UID：${uid}"
-                            RunLog.record(RunLog.Kind.SYS, text = "❌ $err")
-                            return SwitchResult.Failed(err, taps)
-                        }
-
-                        // 当前在大厅但不是目标号（或目标号未绑定且还没走过切号列表）：点右上角「设置」准备退出登录
+                        // 透明大厅背景容易导致稳定误读，改在纯色设置页独立复核。
                         else -> {
-                            needLogoutFirst = true
                             val settingsPt = det.target(AccountSwitchPolicy.KEY_SETTINGS)
                             if (settingsPt != null) {
                                 if (!guardRetry("lobby_settings", lastActionKey, sameActionCount)) {
@@ -154,7 +152,7 @@ object AccountSwitcher {
                                     lastActionKey = "lobby_settings"
                                     sameActionCount = 1
                                 }
-                                onStatus("当前非目标号，正在进入设置退出登录…")
+                                onStatus(if (uid == null) "大厅文字不清晰，前往设置页复核…" else "进入游戏设置页复核 UID…")
                                 tapHumanized(settingsPt, humanize)
                                 taps++
                                 delay(AFTER_TAP_MS)
@@ -166,6 +164,29 @@ object AccountSwitcher {
                 }
 
                 AccountScreen.GAME_SETTINGS -> {
+                    val uid = samples.accept(frameId, report.cnUid)
+                    if (uid == null) {
+                        if (samples.attempts >= 6) return SwitchResult.Failed("设置页 UID 读数不稳定，已停止", taps)
+                        onStatus("正在复核设置页 UID（${samples.attempts}/6）")
+                        delay(STEP_POLL_MS)
+                        continue
+                    }
+                    when (AccountSwitchPolicy.settingsDecision(targetAccount.cnUid, uid, pickedFromList)) {
+                        AccountSwitchPolicy.SettingsDecision.RETURN_TO_LOBBY -> {
+                            if (!VirtualScreenClient.back()) return SwitchResult.Failed("设置页返回失败，已停止", taps)
+                            returningUid = uid
+                            returnChecks = 0
+                            onStatus("设置页核对完成，正在返回大厅…")
+                            delay(AFTER_TAP_MS)
+                            continue
+                        }
+                        AccountSwitchPolicy.SettingsDecision.STOP -> {
+                            val err = "设置页 UID 复核不匹配，已停止\n绑定 UID：${targetAccount.cnUid}\n识别 UID：$uid"
+                            RunLog.record(RunLog.Kind.SYS, text = err)
+                            return SwitchResult.Failed(err, taps)
+                        }
+                        AccountSwitchPolicy.SettingsDecision.SWITCH -> Unit
+                    }
                     val logoutPt = det.target(AccountSwitchPolicy.KEY_LOGOUT)
                     if (logoutPt != null) {
                         if (!guardRetry("settings_logout", lastActionKey, sameActionCount)) {
@@ -197,7 +218,7 @@ object AccountSwitcher {
                         onStatus("确认退出当前账号…")
                         tapHumanized(confirmPt, humanize)
                         taps++
-                        needLogoutFirst = false
+
                         pickedFromList = false
                         delay(1800L)
                     } else {
@@ -206,7 +227,7 @@ object AccountSwitcher {
                 }
 
                 AccountScreen.LOGIN_PAGE -> {
-                    needLogoutFirst = false
+
                     val isChecked = report.agreementChecked ?: true
                     val checkboxPt = det.target(AccountSwitchPolicy.KEY_AGREEMENT_CHECKBOX)
                     val qqBtnPt = det.target(AccountSwitchPolicy.KEY_QQ_LOGIN)
