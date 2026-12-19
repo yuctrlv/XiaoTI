@@ -11,11 +11,13 @@ import com.xiaoti.auto.account.AccountSwitchPolicy.ScreenDetection;
 import com.xiaoti.auto.account.BindUidResult;
 import com.xiaoti.auto.account.LoginPlatform;
 import com.xiaoti.auto.account.UidVerifyOutcome;
+import com.xiaoti.auto.automation.RecognitionWindow;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 纯 JVM 逻辑单元测试（零 Android 依赖）：验证多号轮换识图规则与安全护栏。
@@ -38,6 +40,18 @@ public class AccountSwitchPolicyTest {
 
     public static void main(String[] args) {
         AccountSwitchPolicy P = AccountSwitchPolicy.INSTANCE;
+        RecognitionWindow clock = new RecognitionWindow();
+        ScreenDetection auth = new ScreenDetection(AccountScreen.QQ_SECONDARY_AUTH, Map.of(), "");
+        ScreenDetection unknown = new ScreenDetection(AccountScreen.UNKNOWN, Map.of(), "");
+        ScreenDetection popup = new ScreenDetection(AccountScreen.UNKNOWN,
+            Map.of(AccountSwitchPolicy.KEY_CLOSE_EVENT, new NormPoint(.95f, .067f)), "");
+        clock.begin(auth.pageLabel(false, false), 0);
+        check("dark transition keeps previous clock", unknown.pageLabel(false, false) == null);
+        clock.begin(unknown.pageLabel(true, false), 14900);
+        clock.begin(popup.pageLabel(false, false), 15200);
+        check("ad has its own clock after QQ approval", clock.remaining(15200, 0, 15) == 14700);
+        clock.begin(unknown.pageLabel(true, false), 28700);
+        check("same ad cannot extend its timeout", clock.remaining(29900, 0, 15) == 0);
         OcrBox overview = box("特勤处",.01f,.02f,.13f,.09f);
         OcrBox tech = box("技术中心",.1f,.3f,.2f,.4f);
         OcrBox armor = box("防具台",.3f,.6f,.44f,.7f);
@@ -49,9 +63,17 @@ public class AccountSwitchPolicyTest {
         check("confirm dialog blocks navigation", P.classifyScreen(Arrays.asList(overview, tech, armor, upgrade,
                 box("确认",.4f,.5f,.5f,.6f))).target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) == null);
         OcrBox play = box("前往游玩ト", .02f, .84f, .2f, .94f);
-        check("mode chooser can advance to lobby", P.classifyScreen(Arrays.asList(
-            box("烽火地带", .01f,.1f,.2f,.2f), play, box("全面战场", .4f,.8f,.6f,.9f)
-        )).target(AccountSwitchPolicy.KEY_ENTER_HAZARD) != null);
+        OcrBox hazard = box("烽火地带", .01f,.1f,.2f,.2f);
+        ScreenDetection mode = P.classifyScreen(List.of(hazard, play));
+        check("hazard needs no other mode name", mode.target(AccountSwitchPolicy.KEY_ENTER_HAZARD) != null);
+        check("another mode cannot trigger entry", P.classifyScreen(List.of(
+            box("全面战场", .01f,.1f,.2f,.2f), play)).target(AccountSwitchPolicy.KEY_ENTER_HAZARD) == null);
+        check("ignore play outside hazard column", P.classifyScreen(List.of(hazard,
+            box("前往游玩", .42f,.84f,.6f,.94f))).target(AccountSwitchPolicy.KEY_ENTER_HAZARD) == null);
+        check("dialog blocks mode entry", P.classifyScreen(List.of(hazard, play,
+            box("确认",.4f,.5f,.5f,.6f))).target(AccountSwitchPolicy.KEY_ENTER_HAZARD) == null);
+        clock.begin(mode.pageLabel(false, false), 30000);
+        check("mode chooser starts next step", clock.remaining(30000, 0, 15) == 15000);
         check("isolated play text is not enough", P.classifyScreen(Arrays.asList(play))
             .target(AccountSwitchPolicy.KEY_ENTER_HAZARD) == null);
 

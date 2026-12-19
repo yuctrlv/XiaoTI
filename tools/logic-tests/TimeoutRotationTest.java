@@ -29,6 +29,13 @@ public class TimeoutRotationTest {
         check(new MultiAccountConfig(true,"a",List.of(b)).getRotationAccounts().equals(List.of(b)));
         check(new MultiAccountConfig(true,"a",List.of(disabled)).getMissingTarget());
         check(!new MultiAccountConfig(false,"a",List.of()).getMissingTarget());
+        // 关闭自动轮换时，首页仍可预览全部已导入账号并仅在点击运行时切到所选账号
+        MultiAccountConfig manualCfg = new MultiAccountConfig(false, "a", List.of(a, b));
+        check(manualCfg.getPreviewAccounts().equals(List.of(a, b)));
+        check(manualCfg.previewAccount("b").equals(b));
+        check(manualCfg.resolveExecutionTargets("b").equals(List.of(b)));
+        check(cfg.resolveExecutionTargets("b").equals(List.of(a, b)));
+        check(new MultiAccountConfig(false, "", List.of()).resolveExecutionTargets("").isEmpty());
         System.out.println("Timeout and rotation checks passed");
     }
 }

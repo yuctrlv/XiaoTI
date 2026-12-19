@@ -51,7 +51,8 @@ object AccountSwitcher {
         val startMs = android.os.SystemClock.elapsedRealtime()
         val window = com.xiaoti.auto.automation.RecognitionWindow().apply { begin("UNKNOWN", startMs) }
         fun remaining() = window.remaining(android.os.SystemClock.elapsedRealtime(), 0, 15)
-        fun timedOut() = SwitchResult.Failed("「${targetAccount.displayName}」切号页面等待超时（${window.limitSeconds(0, 15)} 秒）", taps)
+        var lastPage = "等待游戏画面"
+        fun timedOut() = SwitchResult.Failed("「${targetAccount.displayName}」等待超时（${window.limitSeconds(0, 15)} 秒），上次识别到：$lastPage", taps)
 
         var previousScreen: AccountScreen? = null
         var observedTaps = 0
@@ -100,31 +101,19 @@ object AccountSwitcher {
             if (report.blocked) return SwitchResult.Failed("检测到账号限制，请手动核对", taps)
             val det = report.detection
             // 过渡帧识别不到页面时沿用原时钟，避免在已知页与未知页之间抖动续期。
-            if (det.screen != AccountScreen.UNKNOWN) window.begin(det.screen.name, android.os.SystemClock.elapsedRealtime())
-            else if (det.target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) != null) {
-                window.begin(det.detail, android.os.SystemClock.elapsedRealtime())
-            }
-            window.observeLoading(report.loading)
-            if (taps != observedTaps || det.screen != previousScreen) {
-                val page = when (det.screen.name) {
-                    "LOGIN_PAGE" -> "游戏登录"
-                    "QQ_AUTH_CONFIRM" -> "QQ 授权"
-                    "QQ_ACCOUNT_PICKER" -> "QQ 账号列表"
-                    "QQ_SECONDARY_AUTH" -> "QQ 二次授权"
-                    "GAME_LOBBY" -> "游戏大厅"
-                    "GAME_SETTINGS" -> "游戏设置"
-                    "LOGOUT_CONFIRM" -> "退出确认"
-                    "UNKNOWN" -> "未识别"
-                    else -> det.screen.name
-                }
+            val page = det.pageLabel(report.eventCandidate, report.loading)
+            if (page != null) window.begin(page, android.os.SystemClock.elapsedRealtime())
+            window.observeLoading(page == "游戏加载")
+            if (taps != observedTaps || page != null && page != lastPage) {
                 val label = when {
                     taps == observedTaps -> "当前页面"
-                    previousScreen == det.screen -> "点击后仍在"
+                    page == lastPage -> "点击后仍在"
                     else -> "点击后识别到"
                 }
-                RunLog.record(RunLog.Kind.ACT, text = "$label · $page")
+                RunLog.record(RunLog.Kind.ACT, text = "$label · ${page ?: "等待画面稳定"}")
                 observedTaps = taps
             }
+            if (page != null) lastPage = page
             if (det.screen != previousScreen) samples = AccountSwitchPolicy.UidSamples()
             previousScreen = det.screen
             // 设置页核验后只允许直接返回大厅，不跨过登录、切号等页面复用结果。
@@ -133,6 +122,11 @@ object AccountSwitcher {
                     return SwitchResult.Failed("核验后没有直接回到大厅，已停止", taps)
                 }
                 delay(STEP_POLL_MS)
+                continue
+            }
+            if (report.eventCandidate) {
+                onStatus("正在核对活动弹窗的关闭按钮")
+                delay(250L)
                 continue
             }
             when (det.screen) {
@@ -385,7 +379,8 @@ object AccountSwitcher {
                     }
                     val close = det.target(AccountSwitchPolicy.KEY_CLOSE_EVENT)
                     if (close != null) {
-                        onStatus("双帧识别到活动弹窗，关闭后继续核对账号")
+                        onStatus("关闭活动弹窗后核对账号")
+                        RunLog.record(RunLog.Kind.ACT, text = "连续两帧确认活动弹窗，点击右上角关闭")
                         tapHumanized(close, humanize)
                         taps++
                         delay(AFTER_TAP_MS)

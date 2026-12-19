@@ -54,7 +54,6 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.zIndex
 import com.xiaoti.auto.account.AccountStore
-import com.xiaoti.auto.analyze.Analyzer
 import com.xiaoti.auto.automation.AutomationRunner
 import com.xiaoti.auto.automation.HarvestScheduler
 import com.xiaoti.auto.automation.RunLog
@@ -323,13 +322,11 @@ private fun App(
             Column(modifier = Modifier.fillMaxSize()) {
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                     KeepAliveTabSlot(active = tab == Tab.HOME, mounted = Tab.HOME in visitedTabs, index = Tab.HOME.ordinal, selectedIndex = tab.ordinal) {
-                        val analysis by Analyzer.state.collectAsState()
                         val auto by AutomationRunner.state.collectAsState()
                         RunPage(
                             modifier = Modifier.fillMaxSize().statusBarsPadding(),
                             shizuku = shizuku,
                             screen = screen,
-                            analysis = analysis,
                             auto = auto,
                             profile = current,
                             settings = settings,

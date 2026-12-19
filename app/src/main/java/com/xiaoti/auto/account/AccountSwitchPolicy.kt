@@ -94,6 +94,24 @@ object AccountSwitchPolicy {
         val detail: String = "",
     ) {
         fun target(key: String): NormPoint? = targets[key]
+
+        /** 只有已认出的新页面才换计时。过渡黑帧、重复候选和重试不延长同一步。 */
+        fun pageLabel(eventCandidate: Boolean, loading: Boolean): String? = when (screen) {
+            AccountScreen.LOGIN_PAGE -> "游戏登录"
+            AccountScreen.QQ_AUTH_CONFIRM -> "QQ 授权"
+            AccountScreen.QQ_ACCOUNT_PICKER -> "QQ 账号列表"
+            AccountScreen.QQ_SECONDARY_AUTH -> "QQ 二次授权"
+            AccountScreen.GAME_LOBBY -> "游戏大厅"
+            AccountScreen.GAME_SETTINGS -> "游戏设置"
+            AccountScreen.LOGOUT_CONFIRM -> "退出确认"
+            AccountScreen.UNKNOWN -> when {
+                target(KEY_BACK_TO_LOBBY) != null -> detail
+                target(KEY_ENTER_HAZARD) != null -> "模式选择页"
+                target(KEY_CLOSE_EVENT) != null || eventCandidate -> "活动弹窗"
+                loading -> "游戏加载"
+                else -> null
+            }
+        }
     }
 
     // 常用目标按钮 Key（统一常量，避免拼写错）
@@ -311,10 +329,12 @@ object AccountSwitchPolicy {
             }
         }
 
+        // 只核对烽火地带这一栏，其他模式的文案随版本变化。
         val enter = boxes.firstOrNull {
             it.cx < 0.35f && it.cy > 0.72f && normalize(it.text).contains("前往游玩")
         }
-        if (enter != null && hasAnyText(boxes, "烽火地带") && hasAnyText(boxes, "全面战场", "黑鹰坠落", "黑潮爆破")) {
+        if (enter != null && confirmBox == null && cancelBox == null &&
+            boxes.any { it.cx < 0.35f && normalize(it.text).contains("烽火地带") }) {
             return ScreenDetection(AccountScreen.UNKNOWN,
                 mapOf(KEY_ENTER_HAZARD to NormPoint(enter.cx, enter.cy)), "模式选择页")
         }

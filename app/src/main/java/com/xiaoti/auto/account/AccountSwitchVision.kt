@@ -28,6 +28,7 @@ object AccountSwitchVision {
         val cnUid: String? = null,
         val loading: Boolean = false,
         val blocked: Boolean = false,
+        val eventCandidate: Boolean = false,
     )
 
     /**
@@ -87,6 +88,8 @@ object AccountSwitchVision {
                     candidate.x.toFloat() / bitmap.width, candidate.y.toFloat() / bitmap.height)
                 return FrameReport(detection.copy(targets = mapOf(AccountSwitchPolicy.KEY_CLOSE_EVENT to point)))
             }
+            // 首帧已匹配活动文字和关闭图标，进入独立核对步骤；不提供点击坐标。
+            if (candidate != null) return FrameReport(detection, eventCandidate = true)
         }
         return when (detection.screen) {
             AccountScreen.LOGIN_PAGE -> {

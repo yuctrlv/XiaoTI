@@ -54,6 +54,10 @@ data class MultiAccountConfig(
     /** 首页立即切号独立于自动任务的参与名单。 */
     val loginTargets: List<AccountProfile> get() = accounts.sortedBy { it.order }
 
+    /** 首页用于本地预览倒计时与独立制造配置的账号栏：开轮换看轮换名单，关轮换看全部已导入账号。 */
+    val previewAccounts: List<AccountProfile>
+        get() = if (enabled) rotationAccounts else loginTargets
+
     val missingTarget: Boolean get() = enabled && accounts.none { it.enabled }
 
     fun viewedAccount(selectedId: String): AccountProfile? {
@@ -61,6 +65,20 @@ data class MultiAccountConfig(
         return rotation.firstOrNull { it.id == selectedId }
             ?: rotation.firstOrNull { it.id == activeAccountId }
             ?: rotation.firstOrNull()
+    }
+
+    /** 首页当前选中的预览账号（不改变登录状态；关轮换时也支持浏览任意已导入账号的独立计时）。 */
+    fun previewAccount(selectedId: String): AccountProfile? {
+        val list = previewAccounts
+        return list.firstOrNull { it.id == selectedId }
+            ?: list.firstOrNull { it.id == activeAccountId }
+            ?: list.firstOrNull()
+    }
+
+    /** 实际点击「开始运行」时应执行的账号名单：开轮换按勾选名单，关轮换按首页当前选中的账号。 */
+    fun resolveExecutionTargets(selectedId: String): List<AccountProfile> {
+        if (enabled) return rotationAccounts
+        return listOfNotNull(previewAccount(selectedId))
     }
 
     fun findById(id: String): AccountProfile? = accounts.firstOrNull { it.id == id }

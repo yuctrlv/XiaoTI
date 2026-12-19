@@ -91,6 +91,7 @@ object AutomationRunner {
         val packageName: String,
         val timeoutSec: Int,
         val retryCap: Int,
+        val selectedAccountId: String = "",
     )
 
     private data class JumpRequest(
@@ -110,6 +111,7 @@ object AutomationRunner {
     /** 画面无变化超时秒数；0 表示一直等待不主动超时 */
     @Volatile private var timeoutSec: Int = AppSettings.DEFAULT_FRAME_TIMEOUT
     @Volatile private var retryCap: Int = 3
+    @Volatile private var requestedAccountId: String = ""
     @Volatile private var loopForeverFlag: Boolean = false
     @Volatile private var incidentId = 0L
     private var incidentTimer: Job? = null
@@ -328,6 +330,7 @@ object AutomationRunner {
             retryCap = cfg.maxRetry,
             loopForever = loopForever,
             clearSavedProgress = true,
+            selectedAccountId = lastStartArgs?.selectedAccountId.orEmpty(),
         )
         return true
     }
@@ -416,6 +419,7 @@ object AutomationRunner {
         loopForever: Boolean = false,
         clearSavedProgress: Boolean = false,
         prepareDisplay: (suspend () -> Unit)? = null,
+        selectedAccountId: String = "",
     ): Job? {
         if (isRunning() || com.xiaoti.auto.account.AccountRecorder.isRunning()) {
             Log.w(TAG, "已经在跑了")
@@ -430,7 +434,8 @@ object AutomationRunner {
         this.timeoutSec = if (timeoutSec <= 0) 0 else timeoutSec.coerceIn(5, 300)
         this.retryCap = retryCap.coerceIn(1, 10)
         this.loopForeverFlag = loopForever
-        this.lastStartArgs = StartArgs(profile.packageName, this.timeoutSec, this.retryCap)
+        this.requestedAccountId = selectedAccountId
+        this.lastStartArgs = StartArgs(profile.packageName, this.timeoutSec, this.retryCap, selectedAccountId)
         pausedFlag = false
         resumeRequested = false
         skipRequested = false
@@ -588,7 +593,8 @@ object AutomationRunner {
             _state.value = _state.value.copy(running = false, interrupted = true, detail = reason)
             return
         }
-        val multiAccounts = multiCfg?.rotationAccounts.orEmpty()
+        val rotationMode = multiCfg?.enabled == true
+        val multiAccounts = multiCfg?.resolveExecutionTargets(requestedAccountId).orEmpty()
         val multiMode = multiAccounts.isNotEmpty()
         var executed = 0
         do {
@@ -612,9 +618,14 @@ object AutomationRunner {
             if (multiMode) {
                 val ctx = appContext!!
                 val now = System.currentTimeMillis()
-                val due = multiAccounts.filter { account ->
-                    val times = AccountStore.loadAccountStations(ctx, account.id).filter { it.enabled }.map { it.finishAtMs }
-                    AccountProfilePolicy.dueForInspection(times, now)
+                // 仅在多号自动轮换模式下跳过未到期账号；用户首页主动选定单个账号点运行则立即切号检查。
+                val due = if (rotationMode) {
+                    multiAccounts.filter { account ->
+                        val times = AccountStore.loadAccountStations(ctx, account.id).filter { it.enabled }.map { it.finishAtMs }
+                        AccountProfilePolicy.dueForInspection(times, now)
+                    }
+                } else {
+                    multiAccounts
                 }
                 if (due.isEmpty()) {
                     RunLog.record(RunLog.Kind.TASK, text = "没有到期或待检查的账号")
@@ -693,7 +704,8 @@ object AutomationRunner {
             val finishes = synchronized(observedFinishTimes) { observedFinishTimes.toMutableList() }
             if (multiMode) {
                 val ctx = requireNotNull(appContext)
-                for (account in AccountStore.reload(ctx).enabledAccounts) {
+                val alarmAccounts = if (rotationMode) AccountStore.reload(ctx).enabledAccounts else multiAccounts
+                for (account in alarmAccounts) {
                     finishes += AccountStore.loadAccountStations(ctx, account.id)
                         .filter { it.enabled }.map { it.finishAtMs }
                 }
@@ -704,7 +716,7 @@ object AutomationRunner {
                     HarvestScheduler.scheduleAtExactMs(
                         ctx,
                         candidateNextMs,
-                        source = if (multiMode) "多号最早倒计时" else "识别最短倒计时",
+                        source = if (rotationMode) "多号最早倒计时" else "识别最短倒计时",
                     )
                 }
             }
@@ -712,13 +724,13 @@ object AutomationRunner {
                 craftFailures.isNotEmpty() -> "部分完成，未续造：${craftFailures.joinToString("、")}"
                 multiMode && executed == 0 -> "暂无到期任务"
                 multiAccounts.size == 1 -> "已完成「${multiAccounts.single().displayName}」的任务"
-                multiMode -> "轮换完成（已执行 $executed 次），累计点击 $taps 次"
-                round > 1 -> "共跑完 $round 轮，累计点击 $taps 次"
-                else -> "全部跑完了，点过 $taps 次"
+                multiMode -> "轮换完成，已执行 $executed 次"
+                round > 1 -> "共完成 $round 轮任务"
+                else -> "已完成本轮制造台检查"
             }
         }
         val succeeded = fatalStopDetail.isBlank() && craftFailures.isEmpty()
-        if (succeeded && multiMode && executed > 0) {
+        if (succeeded && rotationMode && executed > 0) {
             val ctx = requireNotNull(appContext)
             val config = AccountStore.reload(ctx)
             val target = config.findById(AccountStore.returnAccountId(ctx))
@@ -750,7 +762,7 @@ object AutomationRunner {
             history = history.toList(),
         )
         Log.i(TAG, if (succeeded) "✅ $doneMsg" else doneMsg)
-        RunLog.finishRound(doneMsg)
+        RunLog.finishRound("$doneMsg · 点击 $taps 次")
 
         // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
         if (succeeded && (!multiMode || executed > 0)) {

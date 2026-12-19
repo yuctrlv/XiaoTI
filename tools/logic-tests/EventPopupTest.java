@@ -16,8 +16,9 @@ public class EventPopupTest {
     }
     public static void main(String[] args) throws Exception {
         EventPopup p = new EventPopup();
-        String step = "rule_ocr_enter_blacksite", ad = "阿萨拉暖冬节\n参与主题活动领限定外观";
+        String step = "rule_ocr_enter_blacksite", ad = "阿萨拉暖冬节\n收集平安果兑换限定藏品！\n参与主题活动领限定外观！";
         check(p.eligible(step,ad));
+        check(p.eligible("rule_ocr_enter_hazard", ad));
         check(p.eligible(step,"夏日狂欢\n累计签到领取奖励"));
         for (String danger : new String[]{"安全验证","确认购买","授权登录","特勤处","仓库空间不足"})
             check(!p.eligible(step,ad+danger));
