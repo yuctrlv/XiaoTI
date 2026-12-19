@@ -95,8 +95,9 @@ object Similarity {
         val models = modelParts.findAll(wanted).map { it.value }.filter { token -> token.any { it.isDigit() } }.toList()
         if (models.isNotEmpty()) {
             val observed = modelParts.findAll(actual).map { it.value }.toList()
+            fun foldModel(token: String) = token.replace('0', 'O').replace('I', '1')
             if (models.any { expected -> observed.none { seen ->
-                    seen == expected || ('0' in expected && seen == expected.replace('0', 'O'))
+                    seen == expected || foldModel(seen) == foldModel(expected)
                 } }) return 0f
         }
         return best(wanted, actual)
