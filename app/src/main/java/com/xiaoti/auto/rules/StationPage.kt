@@ -18,18 +18,30 @@ data class StationPage(val station: String?, val hasList: Boolean) {
         val names = mapOf("tech" to "技术中心", "workbench" to "工作台",
             "pharmacy" to "制药台", "armor" to "防具台")
 
+        // 真机上左上角返回箭头紧挨首字。仅在制造列表标题中接受实测过的误读。
+        private val misreadTitles = mapOf(
+            "workbench" to listOf("H作台"),
+            "pharmacy" to listOf("甜药台", "世药台"),
+        )
+
         fun read(lines: List<OcrEngine.Line>): StationPage {
             val left = lines.filter { it.nx < 0.36f && it.ny < 0.23f }
             return classify(left.filter { it.ny < 0.125f }.map { it.text }, left.map { it.text })
         }
 
         fun classify(title: List<String>, header: List<String>): StationPage {
-            val titles = title.map { it.replace(" ", "") }
-            val id = names.filterValues { name -> titles.any { name in it } }.keys.singleOrNull()
-            val bar = header.joinToString("|").replace(" ", "")
+            val bar = header.joinToString("|").replace(" ", "").replace("己解锁", "已解锁")
             val cues = listOf("价格", "品质", "已解锁").count { it in bar }
-            return StationPage(id, "全部类型" in bar || cues >= 2 ||
-                (cues >= 1 && ("全部型" in bar || "全部类" in bar)))
+            val hasList = "全部类型" in bar || cues >= 2 ||
+                (cues >= 1 && ("全部型" in bar || "全部类" in bar))
+            val titles = title.map { it.replace(" ", "") }
+            // 同一帧出现两个台名时，即使其中一个精确匹配，也不能据此点击。
+            val station = names.keys.singleOrNull { id ->
+                titles.any { text ->
+                    names.getValue(id) in text || (hasList && misreadTitles[id].orEmpty().any { it in text })
+                }
+            }
+            return StationPage(station, hasList)
         }
     }
 }

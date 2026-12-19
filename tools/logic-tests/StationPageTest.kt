@@ -1,4 +1,5 @@
 import android.graphics.Rect
+import com.xiaoti.auto.automation.ProductionCheck
 import com.xiaoti.auto.ocr.OcrEngine.Line
 import com.xiaoti.auto.rules.*
 
@@ -42,5 +43,30 @@ fun main() {
     check(unknown.route("workbench", true, false) == StationPage.Route.WAIT_FOR_OVERVIEW)
     check(unknown.route("workbench", true, true) == StationPage.Route.RESTART)
     check(next.route("workbench", false, false) == StationPage.Route.CONTINUE)
+    // 12:49 先见人H作台，生产后变成 <H作台。模拟同一轮选品、返回和总览确认。
+    val misreadWork = listOf(line("人H作台", .05f), line("己解锁", .19f), line(ammo, .35f),
+        line("|价格", .12f), line("品质", .12f), line("+|全部类型", .12f))
+    check(hits(misreadWork).single().rule.id == "workbench")
+    check(hits(misreadWork).single().target?.text == ammo)
+    val afterTap = StationPage.read(listOf(line("<H作台", .05f), line("价格", .12f),
+        line("品质", .12f), line(":|全部类型", .12f), line("剩余时间: 07:59:49", .8f, .7f)))
+    check(afterTap.accepts("workbench"))
+    val pending = ProductionCheck("workbench")
+    check(!pending.takeBackAction(old.station, false))
+    check(pending.takeBackAction(afterTap.station, false))
+    check(!pending.takeBackAction(afterTap.station, false))
+    check(pending.observe("workbench", "07:59:47", 500) == null)
+    check(pending.observe("workbench", "07:59:46", 1300) == 28786L)
+    for (title in listOf("<甜药台", "<世药台")) {
+        val pharmacy = listOf(line(title, .05f), line("精密护甲维修包", .6f)) + bar
+        check(hits(pharmacy).single().rule.id == "pharmacy")
+        check(StationPage.read(pharmacy).route("workbench", false, false) == StationPage.Route.WAIT_FOR_OVERVIEW)
+        check(hits(pharmacy + line("人H作台", .04f)).isEmpty())
+    }
+    check(hits(misreadWork + line("技术中心", .05f)).isEmpty())
+    check(hits(bar + line("作台", .05f)).isEmpty())
+    check(hits(bar + line("H作台", .4f)).isEmpty())
+    check(hits(listOf(line("人H作台", .05f), line(ammo, .35f))).isEmpty())
+    check(hits(listOf(line("价格", .12f), line("己解锁", .18f), line("防具台", .04f))).single().rule.id == "armor")
     println("StationPageTest passed")
 }
