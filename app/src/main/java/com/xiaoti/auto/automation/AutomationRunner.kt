@@ -420,6 +420,7 @@ object AutomationRunner {
         clearSavedProgress: Boolean = false,
         prepareDisplay: (suspend () -> Unit)? = null,
         selectedAccountId: String = "",
+        respectWakePolicy: Boolean = false,
     ): Job? {
         if (isRunning() || com.xiaoti.auto.account.AccountRecorder.isRunning()) {
             Log.w(TAG, "已经在跑了")
@@ -435,6 +436,7 @@ object AutomationRunner {
         this.retryCap = retryCap.coerceIn(1, 10)
         this.loopForeverFlag = loopForever
         this.requestedAccountId = selectedAccountId
+        this.respectWakePolicyFlag = respectWakePolicy
         this.lastStartArgs = StartArgs(profile.packageName, this.timeoutSec, this.retryCap, selectedAccountId)
         pausedFlag = false
         resumeRequested = false
@@ -451,7 +453,6 @@ object AutomationRunner {
         stageBreakRequested = false
         fatalStopDetail = ""
         levelsSyncedThisRun = false
-        muteTargetAppIfNeeded(appContext, profile.packageName)
         _state.value = State(
             running = true,
             packageName = profile.packageName,
@@ -494,6 +495,7 @@ object AutomationRunner {
             ErrorSnapshotStore.reset()
             restoreTargetAppAudio()
         }
+        muteTargetAppIfNeeded(appContext, profile.packageName)
         return job
     }
 
@@ -518,13 +520,21 @@ object AutomationRunner {
     @Volatile
     private var levelsSyncedThisRun = false
 
+    @Volatile
+    private var respectWakePolicyFlag = false
+
     private fun muteTargetAppIfNeeded(ctx: Context?, packageName: String) {
         if (ctx == null || packageName.isBlank()) return
         if (!AppSettings.load(ctx).muteDuringRun) return
         Thread {
             runCatching {
+                if (!isRunning()) return@runCatching
                 val ok = VirtualScreenClient.setPackageAudioMuted(packageName, true)
                 if (ok) {
+                    if (!isRunning()) {
+                        VirtualScreenClient.setPackageAudioMuted(packageName, false)
+                        return@runCatching
+                    }
                     mutedTargetPkg = packageName
                     Log.i(TAG, "🔇 已通过 appops 单独静音 $packageName（不影响主屏音视频）")
                     RunLog.record(RunLog.Kind.SYS, text = "🔇 已仅对游戏单独静音（不影响主屏 B站/音乐）")
@@ -627,8 +637,8 @@ object AutomationRunner {
             if (multiMode) {
                 val ctx = appContext!!
                 val now = System.currentTimeMillis()
-                // 仅在多号自动轮换模式下跳过未到期账号；用户首页主动选定单个账号点运行则立即切号检查。
-                val due = if (rotationMode) {
+                // 仅在定时闹钟自动唤醒的多号轮换中按唤醒策略跳过未到期账号；用户手动点首页「开始轮换」则立即执行全部轮换账号。
+                val due = if (rotationMode && respectWakePolicyFlag) {
                     val accountTimes = multiAccounts.map { account ->
                         val times = AccountStore.loadAccountStations(ctx, account.id).filter { it.enabled }.map { it.finishAtMs }
                         account to times
@@ -755,8 +765,8 @@ object AutomationRunner {
         Log.i(TAG, if (succeeded) "✅ $doneMsg" else doneMsg)
         RunLog.finishRound("$doneMsg · 点击 $taps 次")
 
-        // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源）
-        if (succeeded && (!multiMode || executed > 0)) {
+        // 任务正常完成后，按设置自动关闭虚拟副屏并清理后台游戏进程（省电不占资源；即使 0 号到期也不能残留副屏）
+        if (succeeded) {
             val endSettings = appContext?.let { AppSettings.load(it) }
             if (endSettings != null && endSettings.completion != AppSettings.Completion.KEEP) {
                 val exit = endSettings.completion == AppSettings.Completion.EXIT
@@ -2616,8 +2626,9 @@ object AutomationRunner {
      * 4. 每屏均记入 RunLog.Kind.SCROLL（页码、最像文字分数、画面变化%），便于日志排查。
      */
     private val CRAFT_LIST_CROP = floatArrayOf(0.0f, 0.0f, 0.42f, 0.98f)
-    private val DROPDOWN_HEADER_CROP = floatArrayOf(0.17f, 0.08f, 0.34f, 0.17f)
-    private val DROPDOWN_MENU_CROP = floatArrayOf(0.17f, 0.15f, 0.34f, 0.62f)
+    // 左边界放宽至 0.145/0.14，避免把「全部类型 / 瞄具 / 头盔」首字切掉；下拉菜单高度最多扫描到 0.62
+    private val DROPDOWN_HEADER_CROP = floatArrayOf(0.145f, 0.08f, 0.34f, 0.175f)
+    private val DROPDOWN_MENU_CROP = floatArrayOf(0.14f, 0.15f, 0.34f, 0.62f)
 
     /** 辅助：对整帧按归一化区域裁剪并运行局部 OCR（坐标自动还原为整屏 0..1） */
     private suspend fun ocrCroppedRegion(frame: ByteArray, cropNorm: FloatArray): List<com.xiaoti.auto.ocr.OcrEngine.Line> {
@@ -2652,8 +2663,21 @@ object AutomationRunner {
         }.getOrDefault(emptyList())
     }
 
+    /** 在顶部筛选栏 OCR 结果中精准定位「全部类型/当前分类」下拉框按钮（避开左侧的价格/品质） */
+    private fun findDropdownHeaderButton(
+        headerLines: List<com.xiaoti.auto.ocr.OcrEngine.Line>,
+    ): Pair<Float, Float> {
+        val headerBtn = headerLines.firstOrNull { line ->
+            val t = line.text.replace(" ", "")
+            t.isNotBlank() && !t.contains("价格") && !t.contains("品质") && line.nx >= 0.165f
+        } ?: headerLines.maxByOrNull { it.nx }
+        val btnX = (headerBtn?.nx ?: 0.225f).coerceIn(0.185f, 0.285f)
+        val btnY = (headerBtn?.ny ?: 0.125f).coerceIn(0.10f, 0.155f)
+        return btnX to btnY
+    }
+
     /**
-     * 在制造台列表页尝试通过顶部「全部类型」下拉框快速筛选目标分类（如技术中心→战术配件、防具台→头盔）。
+     * 在制造台列表页尝试通过顶部「全部类型」下拉框快速筛选目标分类（如技术中心→瞄具、防具台→头盔）。
      * 命中返回目标分类名；未配置或下拉未命中则返回 null（自动回退「全部类型」极速兜底）。
      */
     private suspend fun tryFilterCraftCategory(
@@ -2667,52 +2691,79 @@ object AutomationRunner {
             ?: return null
         val frame0 = VirtualScreenClient.grabFrameForOcr(85) ?: return null
         val headerLines = ocrCroppedRegion(frame0, DROPDOWN_HEADER_CROP)
-        val normLabel = label.replace(" ", "").lowercase()
         val alreadySelected = headerLines.any {
-            val t = it.text.replace(" ", "").lowercase()
-            t.contains(normLabel) || com.xiaoti.auto.rules.Similarity.best(label, it.text) >= 0.80f
+            RunnerPolicy.matchesCategoryLabel(label, it.text) ||
+                com.xiaoti.auto.rules.Similarity.best(label, it.text) >= 0.80f
         }
         if (alreadySelected) {
             RunLog.record(RunLog.Kind.SCROLL, taskId = taskId, ruleId = ruleId, text = "🏷️ 当前已在分类「$label」中，直接查找")
             return label
         }
-        val headerBtn = headerLines.firstOrNull { it.text.isNotBlank() }
-        val btnX = headerBtn?.nx ?: 0.25f
-        val btnY = headerBtn?.ny ?: 0.125f
+        val (btnX, btnY) = findDropdownHeaderButton(headerLines)
         VirtualScreenClient.tap(btnX, btnY)
-        delay(280)
+        delay(320)
 
         if (resetScrollFirst) {
             repeat(3) {
-                VirtualScreenClient.swipe(0.25f, 0.23f, 0.25f, 0.54f, 220)
+                val upSwipe = RunnerPolicy.computeDropdownSwipe(emptyList(), emptyList(), btnX, scrollDown = false)
+                VirtualScreenClient.swipe(upSwipe[0], upSwipe[1], upSwipe[0], upSwipe[2], 220)
                 delay(160)
             }
         }
 
-        for (scrollTry in 0..5) {
+        val seenMenuTexts = LinkedHashSet<String>()
+        var prevSignature = ""
+        var sameFrameStreak = 0
+
+        for (scrollTry in 0..8) {
             val menuFrame = VirtualScreenClient.grabFrameForOcr(85) ?: break
-            val menuLines = ocrCroppedRegion(menuFrame, DROPDOWN_MENU_CROP).filter { it.ny >= 0.165f }
+            val menuLines = ocrCroppedRegion(menuFrame, DROPDOWN_MENU_CROP)
+                .filter { it.ny >= 0.165f && it.nx <= 0.32f && it.text.isNotBlank() }
+            menuLines.forEach { seenMenuTexts.add(it.text.trim()) }
+
             val matchedLine = menuLines.firstOrNull {
-                val t = it.text.replace(" ", "").lowercase()
-                t.contains(normLabel)
+                RunnerPolicy.matchesCategoryLabel(label, it.text)
             } ?: com.xiaoti.auto.rules.Similarity.find(label, menuLines, 0.78f)?.first
             if (matchedLine != null) {
-                VirtualScreenClient.tap(matchedLine.nx, matchedLine.ny)
+                val tapX = matchedLine.nx.coerceIn(0.175f, 0.275f)
+                VirtualScreenClient.tap(tapX, matchedLine.ny)
                 RunLog.record(
                     RunLog.Kind.SCROLL,
                     taskId = taskId,
                     ruleId = ruleId,
                     text = "🏷️ 已筛选分类「$label」（识别：${matchedLine.text}），大幅缩减列表范围",
                 )
-                delay(320)
+                delay(340)
                 return label
             }
-            if (scrollTry < 5) {
-                VirtualScreenClient.swipe(0.25f, 0.54f, 0.25f, 0.22f, 260)
-                delay(240)
+
+            val signature = menuLines.filter { it.ny <= 0.46f }.joinToString("|") { it.text.trim() }
+            if (signature.isNotBlank() && signature == prevSignature) {
+                sameFrameStreak++
+                if (sameFrameStreak >= 2) break
+            } else {
+                prevSignature = signature
+                sameFrameStreak = 0
+            }
+
+            if (scrollTry < 8) {
+                val swipe = RunnerPolicy.computeDropdownSwipe(
+                    menuYs = menuLines.map { it.ny },
+                    menuXs = menuLines.filter { it.ny <= 0.46f }.map { it.nx },
+                    fallbackX = btnX,
+                    scrollDown = true,
+                )
+                VirtualScreenClient.swipe(swipe[0], swipe[1], swipe[0], swipe[2], 280)
+                delay(260)
             }
         }
 
+        RunLog.record(
+            RunLog.Kind.SCROLL,
+            taskId = taskId,
+            ruleId = ruleId,
+            text = "🏷️ 下拉筛选「$label」未命中（可见项：${seenMenuTexts.take(12).joinToString("/")}），改用全部类型查找",
+        )
         // 未找到对应分类，收起下拉菜单并回退全部类型兜底
         VirtualScreenClient.tap(btnX, btnY)
         delay(220)
@@ -2724,19 +2775,19 @@ object AutomationRunner {
         val frame0 = VirtualScreenClient.grabFrameForOcr(85) ?: return
         val headerLines = ocrCroppedRegion(frame0, DROPDOWN_HEADER_CROP)
         if (headerLines.any { it.text.contains("全部") }) return
-        val btnX = headerLines.firstOrNull()?.nx ?: 0.25f
-        val btnY = headerLines.firstOrNull()?.ny ?: 0.125f
+        val (btnX, btnY) = findDropdownHeaderButton(headerLines)
         VirtualScreenClient.tap(btnX, btnY)
-        delay(260)
+        delay(280)
         repeat(4) {
-            VirtualScreenClient.swipe(0.25f, 0.23f, 0.25f, 0.54f, 220)
-            delay(150)
+            val swipe = RunnerPolicy.computeDropdownSwipe(emptyList(), emptyList(), btnX, scrollDown = false)
+            VirtualScreenClient.swipe(swipe[0], swipe[1], swipe[0], swipe[2], 220)
+            delay(160)
         }
         val menuFrame = VirtualScreenClient.grabFrameForOcr(85) ?: return
-        val menuLines = ocrCroppedRegion(menuFrame, DROPDOWN_MENU_CROP).filter { it.ny >= 0.165f }
+        val menuLines = ocrCroppedRegion(menuFrame, DROPDOWN_MENU_CROP).filter { it.ny >= 0.165f && it.nx <= 0.32f }
         val allBtn = menuLines.firstOrNull { it.text.contains("全部") }
         if (allBtn != null) {
-            VirtualScreenClient.tap(allBtn.nx, allBtn.ny)
+            VirtualScreenClient.tap(allBtn.nx.coerceIn(0.175f, 0.275f), allBtn.ny)
             RunLog.record(RunLog.Kind.SCROLL, taskId = taskId, ruleId = ruleId, text = "🏷️ 已复位筛选为「全部类型」进行兜底查找")
             delay(300)
         } else {

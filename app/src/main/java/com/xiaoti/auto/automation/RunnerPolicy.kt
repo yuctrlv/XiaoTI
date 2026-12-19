@@ -640,4 +640,95 @@ object RunnerPolicy {
         )
         return keywords.any { lower.contains(it) }
     }
+
+    /**
+     * 规范化制造台下拉分类 OCR 文本：去除空格与边框符号，并纠偏真机 ML Kit 常见形近误读
+     *（如「瞄具→喵具」「头盔→买盔」「枪口→抢口」），避免 2 字短分类被单字误读打成 0.50 分直接漏判。
+     */
+    fun normalizeCategoryOcr(raw: String): String {
+        if (raw.isBlank()) return ""
+        val stripped = raw.trim()
+            .replace(Regex("[\\s|+·•—\\-vVˇ▽▼<>〈〉‹›]+"), "")
+            .replace("买盔", "头盔")
+            .replace("提把", "握把")
+            .replace("据把", "握把")
+            .replace("瞄准", "瞄准")
+        return buildString(stripped.length) {
+            for (ch in stripped) {
+                append(
+                    when (ch) {
+                        '喵' -> '瞄'
+                        '抢', '搶', '槍' -> '枪'
+                        '託' -> '托'
+                        '頭' -> '头'
+                        '護' -> '护'
+                        '藥' -> '药'
+                        '裝' -> '装'
+                        '彈' -> '弹'
+                        '級' -> '级'
+                        '類' -> '类'
+                        '體' -> '体'
+                        '擊' -> '击'
+                        '備' -> '备'
+                        '戰' -> '战'
+                        '術' -> '术'
+                        '據' -> '握'
+                        else -> ch.lowercaseChar()
+                    },
+                )
+            }
+        }
+    }
+
+    /**
+     * 判断下拉菜单某一行 OCR 文本是否命中目标分类（兼容实测别名与单字形近误读，同时避免前/后握把串台）。
+     */
+    fun matchesCategoryLabel(targetLabel: String, ocrText: String): Boolean {
+        val normTarget = normalizeCategoryOcr(targetLabel)
+        val normOcr = normalizeCategoryOcr(ocrText)
+        if (normTarget.isBlank() || normOcr.isBlank()) return false
+        val candidates = when (normTarget) {
+            "瞄具" -> listOf("瞄具", "光学瞄具", "瞄准镜", "倍镜")
+            "枪口" -> listOf("枪口", "枪口配件")
+            "战术配件" -> listOf("战术配件", "功能配件")
+            "狙击枪" -> listOf("狙击枪", "狙击步枪")
+            "精准射手步枪" -> listOf("精准射手步枪", "射手步枪")
+            "机枪" -> listOf("机枪", "轻机枪")
+            "维修插板" -> listOf("维修插板", "维修工具包", "维修包")
+            else -> listOf(normTarget)
+        }
+        return candidates.any { cand -> normOcr.contains(cand) }
+    }
+
+    /**
+     * 基于下拉菜单当前可见项的真实坐标计算安全滑动轨迹 `[swipeX, startY, endY]`：
+     * 严格限制在下拉弹窗可视高度以内（y <= 0.44），绝不点到弹窗下方空白处把下拉菜单误关掉。
+     */
+    fun computeDropdownSwipe(
+        menuYs: List<Float>,
+        menuXs: List<Float>,
+        fallbackX: Float,
+        scrollDown: Boolean,
+    ): FloatArray {
+        val inMenuYs = menuYs.filter { it in 0.165f..0.46f }
+        val swipeX = if (menuXs.isNotEmpty()) {
+            menuXs.average().toFloat().coerceIn(0.185f, 0.275f)
+        } else {
+            fallbackX.coerceIn(0.185f, 0.275f)
+        }
+        val topY: Float
+        val bottomY: Float
+        if (inMenuYs.size >= 2) {
+            topY = inMenuYs.min().coerceIn(0.175f, 0.26f)
+            bottomY = inMenuYs.max().coerceIn((topY + 0.08f).coerceAtMost(0.44f), 0.44f)
+        } else {
+            topY = 0.195f
+            bottomY = 0.415f
+        }
+        return if (scrollDown) {
+            floatArrayOf(swipeX, bottomY, topY)
+        } else {
+            floatArrayOf(swipeX, topY, bottomY)
+        }
+    }
 }

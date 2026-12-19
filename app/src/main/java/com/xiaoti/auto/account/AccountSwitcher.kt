@@ -256,6 +256,8 @@ object AccountSwitcher {
                 }
 
                 AccountScreen.LOGIN_PAGE -> {
+                    // 回到登录页（含 QQ 二次授权异常回弹）时重置选号标记，确保重点「QQ登录」后一定再走「切换账号」
+                    pickedFromList = false
 
                     val isChecked = report.agreementChecked ?: true
                     val checkboxPt = det.target(AccountSwitchPolicy.KEY_AGREEMENT_CHECKBOX)
@@ -369,7 +371,7 @@ object AccountSwitcher {
                     if (back != null) {
                         val key = "back:${det.detail}"
                         if (lastActionKey != key) sameActionCount = 0
-                        if (++sameActionCount > 2) return SwitchResult.Failed("未能离开${det.detail}", taps)
+                        if (++sameActionCount > 3) return SwitchResult.Failed("未能离开${det.detail}", taps)
                         lastActionKey = key
                         onStatus("从${det.detail}返回大厅")
                         tapHumanized(back, humanize)

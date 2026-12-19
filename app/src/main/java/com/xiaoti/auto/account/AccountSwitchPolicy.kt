@@ -165,6 +165,15 @@ object AccountSwitchPolicy {
                         '稱' -> '称'
                         '戲' -> '戏'
                         '訊' -> '讯'
+                        '處' -> '处'
+                        '級' -> '级'
+                        '製' -> '制'
+                        '術' -> '术'
+                        '藥' -> '药'
+                        '臺' -> '台'
+                        '動' -> '动'
+                        '場' -> '场'
+                        '庫' -> '库'
                         else -> ch.lowercaseChar()
                     },
                 )
@@ -313,19 +322,54 @@ object AccountSwitchPolicy {
             )
         }
 
-        // 只在标题位置和列表特征同时匹配时允许返回，避免把大厅底栏当返回按钮。
+        // 只在标题/总览特征同时匹配时允许点左上角返回，避免把大厅底栏误判成返回按钮。
+        // 真机 ML Kit 经常把左上角「< 特勤处」读成「人特動处」、「升级制造」读成「升级級制造」，
+        // 或把「< 工作台」读成「ぐ工作台」「H作台」，这里按实测噪声做定向容错。
         val stations = setOf("技术中心", "工作台", "制药台", "防具台")
-        val title = boxes.firstOrNull { it.cx < 0.24f && it.cy < 0.12f &&
-            normalize(it.text).trimStart('<', '〈', '‹') in stations + "特勤处" }
-        if (title != null && confirmBox == null && cancelBox == null) {
-            val overview = title.text.contains("特勤处") && hasAnyText(boxes, "升级制造") &&
-                stations.count { hasAnyText(boxes, it) } >= 2
-            val list = !title.text.contains("特勤处") && hasAnyText(boxes, "全部类型", "已解锁") &&
-                hasAnyText(boxes, "价格", "品质")
-            if (overview || list) {
-                return ScreenDetection(AccountScreen.UNKNOWN,
-                    mapOf(KEY_BACK_TO_LOBBY to NormPoint(0.026f, title.cy)),
-                    if (overview) "特勤处总览" else "制造列表")
+        val stationTitleAliases = listOf("技术中心", "工作台", "h作台", "制药台", "甜药台", "世药台", "防具台")
+        fun isOverviewTitle(norm: String): Boolean = norm.contains("特勤处") || norm.contains("特动处")
+        fun isStationTitle(norm: String): Boolean = stationTitleAliases.any { norm.contains(it) }
+
+        if (confirmBox == null && cancelBox == null) {
+            val topLeftTitle = boxes.firstOrNull { b ->
+                b.cx < 0.24f && b.cy < 0.13f && run {
+                    val norm = normalize(b.text)
+                    isOverviewTitle(norm) || isStationTitle(norm)
+                }
+            }
+            val titleNorm = topLeftTitle?.let { normalize(it.text) }.orEmpty()
+            val stationCardCount = stations.count { hasAnyText(boxes, it) }
+            val hasOverviewAnchor = hasAnyText(
+                boxes,
+                "升级制造",
+                "升级级制造",
+                "进入特勤处",
+                "进入特动处",
+                "指挥中心",
+                "训练中心",
+                "靶场",
+            )
+            val isOverview = (topLeftTitle != null && isOverviewTitle(titleNorm) && stationCardCount >= 2) ||
+                (stationCardCount >= 3 && hasOverviewAnchor)
+            if (isOverview) {
+                val backY = (topLeftTitle?.cy ?: 0.052f).coerceIn(0.03f, 0.09f)
+                return ScreenDetection(
+                    AccountScreen.UNKNOWN,
+                    mapOf(KEY_BACK_TO_LOBBY to NormPoint(0.026f, backY)),
+                    "特勤处总览",
+                )
+            }
+            val isStationList = topLeftTitle != null &&
+                isStationTitle(titleNorm) &&
+                hasAnyText(boxes, "价格", "品质") &&
+                hasAnyText(boxes, "全部类型", "全部型", "全部类", "已解锁", "己解锁", "生产")
+            if (isStationList) {
+                val backY = topLeftTitle!!.cy.coerceIn(0.03f, 0.09f)
+                return ScreenDetection(
+                    AccountScreen.UNKNOWN,
+                    mapOf(KEY_BACK_TO_LOBBY to NormPoint(0.026f, backY)),
+                    "制造列表",
+                )
             }
         }
 

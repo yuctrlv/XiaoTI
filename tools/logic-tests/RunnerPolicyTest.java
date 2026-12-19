@@ -51,7 +51,9 @@ public class RunnerPolicyTest {
         check("missing model number is not a match",matcher.craftScore(helmet,"DICH战术头盔")==0f);
         check("model survives OCR spaces and dash",matcher.craftScore(helmet,"令DICH – 1 战术头盔")>=.72f);
         check("zero/O OCR tolerance",matcher.craftScore("H09防暴头盔","HO9防暴头盔")>=.72f);
+        check("OE2 vs *0E2 OCR tolerance",matcher.craftScore("OE2战斗兴奋剂","*0E2战斗兴奋剂")>=.72f);
         check("actual ammo title",matcher.craftScore("7.62x51mm M62","令7.62x51mm M62*120")>=.72f);
+        check("ammo title survives dropped M after mm",matcher.craftScore("7.62x51mm M62","令7.62x51mm 62*120")>=.72f);
         check("wrong ammo code",matcher.craftScore("7.62x51mm M62","7.62x51mm M61*120")==0f);
         check("actual scope title",matcher.craftScore("灵眼3/7弹道计算狙击镜","必灵眼3/7弹道计算狙击鏡")>=.72f);
         check("actual repair kit",matcher.craftScore("精密头盔维修包","今精密头盔维修包")>=.72f);
@@ -283,6 +285,25 @@ public class RunnerPolicyTest {
         check("isGameLoadingText returns false on login or lobby screens",
             !P.isGameLoadingText("QQ登录 / 微信登录 / 开始游戏")
                 && !P.isGameLoadingText("特勤处 / 仓库 / 改枪台"));
+
+        // ── 16. Dropdown category OCR tolerance & safe in-menu swipe bounds ──
+        check("matchesCategoryLabel tolerates real ML Kit misreads ('喵具', '买盔', '搶口') without confusing grips",
+            P.matchesCategoryLabel("瞄具", "喵具")
+                && P.matchesCategoryLabel("瞄具", "光学瞄具")
+                && P.matchesCategoryLabel("头盔", "买盔")
+                && P.matchesCategoryLabel("枪口", "搶口")
+                && !P.matchesCategoryLabel("前握把", "后握把")
+                && !P.matchesCategoryLabel("后握把", "前握把"));
+        float[] swipeDown = P.computeDropdownSwipe(
+            Arrays.asList(0.19f, 0.26f, 0.33f, 0.40f, 0.60f),
+            Arrays.asList(0.21f, 0.22f, 0.21f, 0.22f),
+            0.225f,
+            true
+        );
+        check("computeDropdownSwipe ignores underlying list y=0.60 and keeps swipe strictly inside dropdown",
+            swipeDown[0] >= 0.185f && swipeDown[0] <= 0.275f
+                && swipeDown[1] <= 0.44f && swipeDown[1] > swipeDown[2]
+                && swipeDown[2] >= 0.175f);
 
         System.out.println("ALL " + passed + " JVM LOGIC TESTS PASSED!");
     }

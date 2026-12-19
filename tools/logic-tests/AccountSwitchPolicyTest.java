@@ -370,6 +370,48 @@ public class AccountSwitchPolicyTest {
         check("QQ masking remains separate from UID display",
             "100****01".equals(M.maskQqForLog("100010001")));
 
+        // ── 10. 特勤处总览 & 制造列表返回大厅容错（实测 ML Kit 噪声：人特動处 / 升级級制造 / ぐ工作台）──
+        List<OcrBox> noisyOverview = Arrays.asList(
+            box("人特動处", 0.01f, 0.03f, 0.09f, 0.07f),
+            box("升级級制造", 0.01f, 0.16f, 0.06f, 0.19f),
+            box("技术中心", 0.12f, 0.20f, 0.19f, 0.24f),
+            box("制药台", 0.12f, 0.60f, 0.19f, 0.64f),
+            box("ぐ工作台", 0.28f, 0.20f, 0.35f, 0.24f),
+            box("防具台", 0.28f, 0.60f, 0.35f, 0.64f),
+            box("进入特動处", 0.80f, 0.89f, 0.96f, 0.95f)
+        );
+        ScreenDetection overviewDet = P.classifyScreen(noisyOverview);
+        check("noisy blacksite overview ('人特動处' + '升级級制造') routes back to lobby",
+            overviewDet.getScreen() == AccountScreen.UNKNOWN
+                && overviewDet.target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) != null
+                && "特勤处总览".equals(overviewDet.getDetail())
+                && "特勤处总览".equals(overviewDet.pageLabel(false, false)));
+
+        List<OcrBox> missingTitleOverview = Arrays.asList(
+            box("技术中心", 0.12f, 0.20f, 0.19f, 0.24f),
+            box("制药台", 0.12f, 0.60f, 0.19f, 0.64f),
+            box("工作台", 0.28f, 0.20f, 0.35f, 0.24f),
+            box("指挥中心", 0.45f, 0.32f, 0.52f, 0.36f)
+        );
+        ScreenDetection missingTitleDet = P.classifyScreen(missingTitleOverview);
+        check("blacksite overview still routes back when top-left title is dropped by OCR",
+            missingTitleDet.getScreen() == AccountScreen.UNKNOWN
+                && missingTitleDet.target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) != null
+                && "特勤处总览".equals(missingTitleDet.getDetail()));
+
+        List<OcrBox> filteredStationList = Arrays.asList(
+            box("ぐ工作台", 0.02f, 0.03f, 0.10f, 0.07f),
+            box("瞄具", 0.03f, 0.13f, 0.08f, 0.17f),
+            box("价格", 0.14f, 0.13f, 0.19f, 0.17f),
+            box("品质", 0.22f, 0.13f, 0.27f, 0.17f),
+            box("己解锁", 0.28f, 0.13f, 0.34f, 0.17f)
+        );
+        ScreenDetection stationListDet = P.classifyScreen(filteredStationList);
+        check("filtered station list ('ぐ工作台' + '己解锁') routes back to overview",
+            stationListDet.getScreen() == AccountScreen.UNKNOWN
+                && stationListDet.target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) != null
+                && "制造列表".equals(stationListDet.getDetail()));
+
         System.out.println("\nALL " + passed + " ACCOUNT SWITCH POLICY TESTS PASSED.");
     }
 }

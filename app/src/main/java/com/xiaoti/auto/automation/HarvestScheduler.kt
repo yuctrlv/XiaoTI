@@ -386,6 +386,7 @@ class HarvestForegroundService : Service() {
             timeoutSec = settings.frameTimeout,
             retryCap = settings.maxRetry,
             selectedAccountId = AccountStore.selectedHomeAccountId(ctx),
+            respectWakePolicy = true,
             prepareDisplay = {
                 val cfg = VirtualDisplayConfig.load(ctx)
                 if (!VirtualScreenClient.state.value.let { it.connected && it.displayId > 0 }) {

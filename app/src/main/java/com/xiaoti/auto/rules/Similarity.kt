@@ -80,25 +80,44 @@ object Similarity {
         return relaxed.coerceIn(0.40f, 0.95f)
     }
 
-    // 制造道具的型号参与身份核对，不能和中文说明一起按编辑距离放宽。
-    private val modelParts = Regex("[A-Z0-9]+")
+    // 方案 A：保留原版模糊匹配的高容错，仅用「数字型号计数」防止 DICH-1/9、M62/M61 买错。
+    // 不再死磕空格和单个字母（如 OCR 把 7.62x51mm M62 吞成 7.62x51mm 62*120 也能稳稳通过）。
+    private val digitGroups = Regex("[0-9]+")
+    private val alphaNumToken = Regex("[A-Z0-9]+")
     private val separators = Regex("[\\s‐‑–—−-]+")
     private val quantity = Regex("[*×]\\s*[0-9]+\\s*$")
 
     private fun craftName(text: String): String =
         text.uppercase().replace(quantity, "").replace(separators, "")
 
+    /** 提取型号里的纯数字分组（如 7.62x51mm M62 -> [7, 62, 51, 62]），先做常见 O/0、I/1 纠偏 */
+    private fun extractDigitCounts(text: String): Map<String, Int> {
+        val cleaned = text.uppercase().replace(quantity, "")
+        val normalized = alphaNumToken.replace(cleaned) { m ->
+            val v = m.value
+            if (v.any { it.isDigit() } || v == "O") {
+                v.replace('O', '0').replace('I', '1')
+            } else {
+                v
+            }
+        }
+        val counts = HashMap<String, Int>()
+        for (m in digitGroups.findAll(normalized)) {
+            counts[m.value] = (counts[m.value] ?: 0) + 1
+        }
+        return counts
+    }
+
     fun craftScore(target: String, text: String): Float {
         val wanted = craftName(target)
         val actual = craftName(text)
         if (wanted.isEmpty() || actual.isEmpty()) return 0f
-        val models = modelParts.findAll(wanted).map { it.value }.filter { token -> token.any { it.isDigit() } }.toList()
-        if (models.isNotEmpty()) {
-            val observed = modelParts.findAll(actual).map { it.value }.toList()
-            fun foldModel(token: String) = token.replace('0', 'O').replace('I', '1')
-            if (models.any { expected -> observed.none { seen ->
-                    seen == expected || foldModel(seen) == foldModel(expected)
-                } }) return 0f
+        val expectedDigits = extractDigitCounts(target)
+        if (expectedDigits.isNotEmpty()) {
+            val observedDigits = extractDigitCounts(text)
+            if (expectedDigits.any { (num, need) -> (observedDigits[num] ?: 0) < need }) {
+                return 0f
+            }
         }
         return best(wanted, actual)
     }

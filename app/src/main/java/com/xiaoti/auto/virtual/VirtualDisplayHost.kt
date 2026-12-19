@@ -219,6 +219,7 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
                     val created = vd.display.displayId
                     displayId = resolveRealDisplayId(manager, created)
                     setFullscreenWindowingMode(displayId)
+                    restoreAutoRotateIfChanged()
                     Log.i(
                         TAG,
                         "✅ 虚拟屏创建成功 | displayId=$displayId ${width}x$height dpi=$densityDpi " +
@@ -368,8 +369,9 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     }.getOrDefault(-1)
 
     private fun captureOriginalAutoRotateIfNeeded() {
-        if (savedAutoRotateBeforeRun < 0) {
-            savedAutoRotateBeforeRun = readSystemAutoRotate()
+        val current = readSystemAutoRotate()
+        if (current >= 0) {
+            savedAutoRotateBeforeRun = current
         }
     }
 
