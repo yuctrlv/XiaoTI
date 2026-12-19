@@ -23,7 +23,12 @@ public class EventPopupTest {
         for (String danger : new String[]{"安全验证","确认购买","授权登录","特勤处","仓库空间不足"})
             check(!p.eligible(step,ad+danger));
         check(!p.eligible("rule_produce",ad));
-        check(!p.eligible(step,"活动"));
+        check(p.eligible(step,""));
+        check(p.eligible(step,"2026 NEW SEASON"));
+        check(p.eligible(step,"雪夜来信"));
+        check(!p.eligible(step,"行前备战 仓库"));
+        check(!p.eligible(step,"基础设置"));
+        check(!p.eligible(step,"Unreal Engine"));
         BufferedImage frame = new BufferedImage(1600,726,BufferedImage.TYPE_INT_RGB);
         check(detect(p,frame)==null);
         Graphics2D g=frame.createGraphics();
@@ -35,6 +40,20 @@ public class EventPopupTest {
         g.drawRect(1497,26,46,46);
         EventPopup.Target x=detect(p,frame);
         check(x!=null);
+        EventPopup poster = new EventPopup();
+        check(!poster.confirm(x,"",1000L));
+        check(poster.confirm(x,"",1250L));
+        check(!poster.confirm(x,"",1750L));
+        check(!poster.confirm(x,"",2000L));
+        // 超过点击校验窗口后仍须保持停手，不能靠重试解除拦截。
+        check(!poster.confirm(x,"",6500L));
+        check(!poster.confirm(x,"",6800L));
+        EventPopup stacked = new EventPopup();
+        check(!stacked.confirm(x,"",1000L));
+        check(stacked.confirm(x,"",1300L));
+        check(!stacked.confirm(null,"",1900L));
+        check(!stacked.confirm(x,"雪夜来信",2200L));
+        check(stacked.confirm(x,"雪夜来信",2500L));
         check(!p.confirm(x,ad));
         check(!p.confirm(null,""));
         check(!p.confirm(x,ad));

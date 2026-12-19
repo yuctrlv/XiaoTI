@@ -9,6 +9,13 @@ enum class LoginPlatform(val label: String) {
     QQ("QQ"),
 }
 
+/** 定时上线唤醒策略（可在「设置 → 多号轮换」中随时切换） */
+enum class WakePolicy(val label: String, val desc: String) {
+    PER_ACCOUNT_ALL_READY("单号全造好", "同一账号启用台全部造完再上线，多号各自独立"),
+    ALL_ACCOUNTS_READY("全号全造好", "等所有参与轮换的账号全部造完，统一上线一次全收"),
+    ANY_STATION_READY("任一台到期", "任意一个制造台造好立刻上线，不浪费冷却"),
+}
+
 /** 单个游戏账号档案（含独立 4 台制造配置与倒计时） */
 data class AccountProfile(
     /** 稳定唯一标识，格式：qq_<qqNumber> */
@@ -117,13 +124,73 @@ enum class UidVerifyOutcome {
 /** 多号管理与录制相关的纯逻辑规则 */
 object AccountProfilePolicy {
     /** 未建立任何计时的账号首次检查。停用全部制造台的账号不参与。 */
-    fun dueForInspection(enabledFinishTimes: List<Long>, now: Long): Boolean =
-        enabledFinishTimes.isNotEmpty() && (enabledFinishTimes.none { it > 0 } ||
-            enabledFinishTimes.any { it in 1L..now })
+    @JvmOverloads
+    fun dueForInspection(
+        enabledFinishTimes: List<Long>,
+        now: Long,
+        policy: WakePolicy = WakePolicy.ANY_STATION_READY,
+    ): Boolean {
+        if (enabledFinishTimes.isEmpty()) return false
+        val timed = enabledFinishTimes.filter { it > 0L }
+        if (timed.isEmpty()) return true
+        return when (policy) {
+            WakePolicy.ANY_STATION_READY -> timed.any { it <= now }
+            WakePolicy.PER_ACCOUNT_ALL_READY,
+            WakePolicy.ALL_ACCOUNTS_READY -> timed.all { it <= now }
+        }
+    }
 
+    /**
+     * 按唤醒策略筛选本次需要切号执行的账号：
+     * - ANY_STATION_READY：任意在造台到期即执行该号；
+     * - PER_ACCOUNT_ALL_READY：该号所有在造台都造好即执行该号；
+     * - ALL_ACCOUNTS_READY：仅当全部轮换账号的在造台都造好（或有首次未建计时的号）时才统一上线执行全部到期号。
+     */
+    fun selectDueAccounts(
+        accountTimes: List<Pair<AccountProfile, List<Long>>>,
+        now: Long,
+        policy: WakePolicy,
+    ): List<AccountProfile> {
+        if (accountTimes.isEmpty()) return emptyList()
+        val eligible = accountTimes.filter { (_, times) -> times.isNotEmpty() }
+        if (eligible.isEmpty()) return emptyList()
+        if (policy == WakePolicy.ALL_ACCOUNTS_READY) {
+            val allReady = eligible.all { (_, times) -> dueForInspection(times, now, policy) }
+            return if (allReady) eligible.map { it.first } else emptyList()
+        }
+        return eligible
+            .filter { (_, times) -> dueForInspection(times, now, policy) }
+            .map { it.first }
+    }
 
     fun nextAlarmMs(finishTimes: List<Long>, now: Long): Long =
         finishTimes.filter { it > now }.minOrNull()?.plus(120_000L) ?: 0L
+
+    /**
+     * 按唤醒策略计算下一次定时闹钟时间戳（+2 分钟缓冲）：
+     * - ANY_STATION_READY：所有账号所有未到期台子中取最早（min）；
+     * - PER_ACCOUNT_ALL_READY：每个账号先取自身所有在造台子的最晚完成时间（max），再在所有账号未到期的全好时间里取最早（min）；
+     * - ALL_ACCOUNTS_READY：取所有账号所有未到期台子的最晚完成时间（max）。
+     */
+    fun nextAlarmMsByPolicy(
+        accountFinishGroups: List<List<Long>>,
+        now: Long,
+        policy: WakePolicy,
+    ): Long {
+        val validGroups = accountFinishGroups.map { grp -> grp.filter { it > 0L } }.filter { it.isNotEmpty() }
+        if (validGroups.isEmpty()) return 0L
+        val raw = when (policy) {
+            WakePolicy.ANY_STATION_READY ->
+                validGroups.flatten().filter { it > now }.minOrNull()
+
+            WakePolicy.PER_ACCOUNT_ALL_READY ->
+                validGroups.mapNotNull { grp -> grp.maxOrNull()?.takeIf { it > now } }.minOrNull()
+
+            WakePolicy.ALL_ACCOUNTS_READY ->
+                validGroups.flatten().maxOrNull()?.takeIf { it > now }
+        }
+        return raw?.plus(120_000L) ?: 0L
+    }
 
 
     fun buildAccountId(platform: LoginPlatform, qqNumber: String): String {

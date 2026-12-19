@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import com.xiaoti.auto.account.AccountProfile
 import com.xiaoti.auto.account.AccountSwitchPolicy
 import com.xiaoti.auto.account.BindUidResult
+import com.xiaoti.auto.account.WakePolicy
 import com.xiaoti.auto.automation.AutomationRunner
 import com.xiaoti.auto.account.AccountProfilePolicy
 import com.xiaoti.auto.account.AccountRecorder
@@ -56,6 +57,7 @@ fun MultiAccountSubPage() {
     var showManualAdd by remember { mutableStateOf(false) }
     val runner by AutomationRunner.state.collectAsState()
     var returnId by remember { mutableStateOf(AccountStore.returnAccountId(context)) }
+    var wakePolicy by remember { mutableStateOf(AccountStore.wakePolicy(context)) }
     var editUid by remember { mutableStateOf<AccountProfile?>(null) }
     var deleteTarget by remember { mutableStateOf<AccountProfile?>(null) }
 
@@ -72,11 +74,42 @@ fun MultiAccountSubPage() {
             checked = cfg.enabled,
             onCheckedChange = { on ->
                 AccountStore.setMultiAccountEnabled(context, on)
+                HarvestScheduler.rescheduleFromStoredTimers(context)
                 if (on && cfg.enabledAccounts.isEmpty()) {
                     Toast.makeText(context, "请先添加并勾选至少一个账号", Toast.LENGTH_SHORT).show()
                 }
             },
         )
+    }
+
+    LspSectionHeader("定时上线唤醒策略")
+    LspCard(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(wakePolicy.desc, fontSize = 12.sp, color = c.onSurfaceVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                WakePolicy.entries.forEach { policy ->
+                    LspChip(
+                        text = policy.label,
+                        selected = wakePolicy == policy,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            wakePolicy = policy
+                            AccountStore.setWakePolicy(context, policy)
+                            val nextMs = HarvestScheduler.rescheduleFromStoredTimers(context)
+                            val tip = if (nextMs > 0L) {
+                                "已切换为「${policy.label}」，下次预约：${HarvestScheduler.formatTriggerTime(nextMs)}"
+                            } else {
+                                "已切换为「${policy.label}」"
+                            }
+                            Toast.makeText(context, tip, Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                }
+            }
+        }
     }
 
     LspSectionHeader("一键自动识别 QQ 账号")

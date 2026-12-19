@@ -1,4 +1,4 @@
-﻿package com.xiaoti.auto.automation
+package com.xiaoti.auto.automation
 
 import android.content.Context
 import kotlinx.coroutines.asContextElement
@@ -479,6 +479,15 @@ object AutomationRunner {
                     interrupted = true,
                     detail = "出错了：${t.message}",
                 )
+            } finally {
+                // 也覆盖副屏准备失败、提前返回和任务被取消的路径。
+                appContext?.let { ctx ->
+                    runCatching {
+                        if (!AppSettings.load(ctx).scheduleEnabled) return@runCatching
+                        val finishes = synchronized(observedFinishTimes) { observedFinishTimes.toList() }
+                        HarvestScheduler.rescheduleFromStoredTimers(ctx, extraObservedFinishes = finishes)
+                    }.onFailure { Log.e(TAG, "重新预约制造任务失败", it) }
+                }
             }
         }
         job?.invokeOnCompletion {
@@ -620,10 +629,11 @@ object AutomationRunner {
                 val now = System.currentTimeMillis()
                 // 仅在多号自动轮换模式下跳过未到期账号；用户首页主动选定单个账号点运行则立即切号检查。
                 val due = if (rotationMode) {
-                    multiAccounts.filter { account ->
+                    val accountTimes = multiAccounts.map { account ->
                         val times = AccountStore.loadAccountStations(ctx, account.id).filter { it.enabled }.map { it.finishAtMs }
-                        AccountProfilePolicy.dueForInspection(times, now)
+                        account to times
                     }
+                    AccountProfilePolicy.selectDueAccounts(accountTimes, now, AccountStore.wakePolicy(ctx))
                 } else {
                     multiAccounts
                 }
@@ -701,25 +711,6 @@ object AutomationRunner {
         } else {
             // 全部任务与阶段正常跑完后统一清理断点进度，避免下次冷启动误停在最后一步
             appContext?.let { ProgressStore.clear(it, profileRef.packageName) }
-            val finishes = synchronized(observedFinishTimes) { observedFinishTimes.toMutableList() }
-            if (multiMode) {
-                val ctx = requireNotNull(appContext)
-                val alarmAccounts = if (rotationMode) AccountStore.reload(ctx).enabledAccounts else multiAccounts
-                for (account in alarmAccounts) {
-                    finishes += AccountStore.loadAccountStations(ctx, account.id)
-                        .filter { it.enabled }.map { it.finishAtMs }
-                }
-            }
-            val candidateNextMs = AccountProfilePolicy.nextAlarmMs(finishes, System.currentTimeMillis())
-            if (candidateNextMs > 0L) {
-                appContext?.let { ctx ->
-                    HarvestScheduler.scheduleAtExactMs(
-                        ctx,
-                        candidateNextMs,
-                        source = if (rotationMode) "多号最早倒计时" else "识别最短倒计时",
-                    )
-                }
-            }
             when {
                 craftFailures.isNotEmpty() -> "部分完成，未续造：${craftFailures.joinToString("、")}"
                 multiMode && executed == 0 -> "暂无到期任务"
@@ -2757,19 +2748,19 @@ object AutomationRunner {
     private class LostStationPage(message: String) : Exception(message)
 
     // 页面丢失不等于道具不存在。必须中断整次搜索，不能再点筛选或尝试备选。
-    private fun checkSearchPage(rule: ScreenRule, lines: List<com.xiaoti.auto.ocr.OcrEngine.Line>) {
+    private fun checkSearchPage(rule: ScreenRule, lines: List<com.xiaoti.auto.ocr.OcrEngine.Line>, appliedCategory: String?) {
         val expected = StationPage.names[rule.bindStation] ?: return
         if (rule.bindRole != "craft_slot") return
-        val page = StationPage.read(lines)
+        val page = StationPage.read(lines, appliedCategory)
         if (!page.accepts(rule.bindStation)) {
             throw LostStationPage("翻页时未确认${expected}列表，当前标题为${StationPage.names[page.station] ?: "未知"}，已停止查找")
         }
     }
 
-    private suspend fun checkSwipePage(rule: ScreenRule) {
+    private suspend fun checkSwipePage(rule: ScreenRule, appliedCategory: String? = null) {
         if (rule.bindRole != "craft_slot" || rule.bindStation !in StationPage.names) return
         val frame = VirtualScreenClient.grabFrameForOcr(85)
-        checkSearchPage(rule, if (frame == null) emptyList() else ocrCroppedRegion(frame, CRAFT_LIST_CROP))
+        checkSearchPage(rule, if (frame == null) emptyList() else ocrCroppedRegion(frame, CRAFT_LIST_CROP), appliedCategory)
     }
 
     /** 快速反向大滑回列表顶部（未启用分类筛选时，顺延备选道具前复位） */
@@ -2787,11 +2778,12 @@ object AutomationRunner {
     private suspend fun probeCraftCurrentScreen(
         searchRule: ScreenRule,
         profile: AppProfile,
+        appliedCategory: String?,
     ): RuleScore? {
         val frame = VirtualScreenClient.grabFrameForOcr(90) ?: throw LostStationPage("未获取到制造列表画面，已停止查找")
         val snap = Analyzer.analyze(frame, profile, listOf(searchRule), ocrCropNorm = CRAFT_LIST_CROP)
         ErrorSnapshotStore.observe(frame, snap.lines.joinToString(" ") { it.text })
-        checkSearchPage(searchRule, snap.lines)
+        checkSearchPage(searchRule, snap.lines, appliedCategory)
         return snap.hits.firstOrNull {
             it.rule.id == searchRule.id && (searchRule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
         }
@@ -2822,7 +2814,7 @@ object AutomationRunner {
             // 筛选分类后，页面顶部不再显示「全部类型」，改用目标道具名作为 screenText 配合左侧列表局部 OCR 精准命中
             val searchRule = step.copy(screenText = listOf(step.targetText))
             if (appliedCategory != null) {
-                foundHit = probeCraftCurrentScreen(searchRule, profile)
+                foundHit = probeCraftCurrentScreen(searchRule, profile, appliedCategory)
                 if (foundHit != null) {
                     RunLog.record(
                         RunLog.Kind.SCROLL,
@@ -2838,7 +2830,7 @@ object AutomationRunner {
                     rule = searchRule,
                     profile = profile,
                     initialOcrLines = if (appliedCategory != null) emptyList() else snapLines,
-                    categoryTag = appliedCategory.orEmpty(),
+                    appliedCategory = appliedCategory,
                     useCraftListCrop = true,
                 )
             }
@@ -2871,11 +2863,12 @@ object AutomationRunner {
                     }
                 }
                 val backupSearchRule = if (backupRule.targetText.isNotBlank()) backupRule.copy(screenText = listOf(backupRule.targetText)) else backupRule
-                foundHit = probeCraftCurrentScreen(backupSearchRule, profile)
+                appliedCategory = backupCategory
+                foundHit = probeCraftCurrentScreen(backupSearchRule, profile, appliedCategory)
                     ?: scrollToFindHit(
                         rule = backupSearchRule,
                         profile = profile,
-                        categoryTag = backupCategory.orEmpty(),
+                        appliedCategory = backupCategory,
                         useCraftListCrop = true,
                     )
             }
@@ -2885,7 +2878,7 @@ object AutomationRunner {
             val tappedOk = actOn(foundHit, jpeg)
             if (stageBreakRequested) return SearchResult.SKIPPED
             if (!tappedOk) return SearchResult.Failed("点击「${selectedRule.displayName}」未成功")
-            if (isCraftSlot && !verifyAndEnsureCraftSelected(selectedRule, profile, task.id, foundHit.target)) {
+            if (isCraftSlot && !verifyAndEnsureCraftSelected(selectedRule, profile, task.id, foundHit.target, appliedCategory)) {
                 return SearchResult.Failed("「${selectedRule.targetText}」与右侧详情不符，已暂停")
             }
             delay(500)
@@ -3012,6 +3005,7 @@ object AutomationRunner {
         profile: AppProfile,
         taskId: String,
         firstTarget: com.xiaoti.auto.ocr.OcrEngine.Line?,
+        appliedCategory: String? = null,
     ): Boolean {
         var previous = firstTarget
         val wanted = rule.targetText.trim()
@@ -3028,7 +3022,7 @@ object AutomationRunner {
                     if (!bmp.isRecycled) bmp.recycle()
                 }
             }.getOrDefault(emptyList())
-            if (rule.bindStation in StationPage.names && !StationPage.read(ocrLines).accepts(rule.bindStation)) {
+            if (rule.bindStation in StationPage.names && !StationPage.read(ocrLines, appliedCategory).accepts(rule.bindStation)) {
                 // 转场时标题可能短暂消失，此帧不补点、不确认成功。
                 continue
             }
@@ -3092,7 +3086,7 @@ object AutomationRunner {
         rule: ScreenRule,
         profile: AppProfile,
         initialOcrLines: List<com.xiaoti.auto.ocr.OcrEngine.Line> = emptyList(),
-        categoryTag: String = "",
+        appliedCategory: String? = null,
         useCraftListCrop: Boolean = false,
     ): RuleScore? {
         val rounds = if (rule.bindRole == "craft_slot") {
@@ -3103,7 +3097,7 @@ object AutomationRunner {
         val cropNorm = if (useCraftListCrop) CRAFT_LIST_CROP else null
         val ctx = appContext
         val baseKey = if (rule.targetText.isNotBlank()) "${rule.id}_${rule.targetText.trim()}" else rule.id
-        val scrollCacheKey = if (categoryTag.isNotBlank()) "${baseKey}_$categoryTag" else baseKey
+        val scrollCacheKey = if (!appliedCategory.isNullOrBlank()) "${baseKey}_$appliedCategory" else baseKey
         val remembered = ctx?.let { ProgressStore.loadScrollPos(it, profile.packageName, scrollCacheKey) } ?: 0
 
         fun extractScrollTexts(lines: List<com.xiaoti.auto.ocr.OcrEngine.Line>): List<String> {
@@ -3124,7 +3118,7 @@ object AutomationRunner {
         if (remembered in 1..rounds) {
             RunLog.record(RunLog.Kind.SCROLL, ruleId = rule.id, text = "${rule.displayName} · 位置记忆：直奔第 $remembered 屏")
             repeat(remembered) {
-                checkSwipePage(rule)
+                checkSwipePage(rule, appliedCategory)
                 performDirectedSwipe(rule, reverse = false)
                 delay(240)
             }
@@ -3132,7 +3126,7 @@ object AutomationRunner {
             val jpeg = VirtualScreenClient.grabFrameForOcr(90)
             if (jpeg != null) {
                 val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
-                checkSearchPage(rule, snap.lines)
+                checkSearchPage(rule, snap.lines, appliedCategory)
                 ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
                 val hit = snap.hits.firstOrNull {
                     it.rule.id == rule.id && (rule.targetText.isBlank() || it.target != null || it.points.isNotEmpty())
@@ -3144,7 +3138,7 @@ object AutomationRunner {
             }
             ctx?.let { ProgressStore.clearScrollPos(it, profile.packageName, scrollCacheKey) }
             repeat(remembered + 1) {
-                checkSwipePage(rule)
+                checkSwipePage(rule, appliedCategory)
                 performDirectedSwipe(rule, reverse = true)
                 delay(180)
             }
@@ -3153,20 +3147,20 @@ object AutomationRunner {
 
         var prevJpeg = VirtualScreenClient.grabFrameForOcr(75)
         var prevOcrTexts = extractScrollTexts(initialOcrLines)
-        checkSwipePage(rule)
+        checkSwipePage(rule, appliedCategory)
         for (page in 1..rounds) {
             performDirectedSwipe(rule, reverse = false)
             delay(280)
             val jpeg = VirtualScreenClient.grabFrameForOcr(90)
             if (jpeg == null) {
-                checkSearchPage(rule, emptyList())
+                checkSearchPage(rule, emptyList(), appliedCategory)
                 continue
             }
             val diffPct = computeFrameDiffPercent(prevJpeg, jpeg, rule)
             prevJpeg = jpeg
             val snap = Analyzer.analyze(jpeg, profile, listOf(rule), ocrCropNorm = cropNorm)
             ErrorSnapshotStore.observe(jpeg, snap.lines.joinToString(" ") { it.text })
-            checkSearchPage(rule, snap.lines)
+            checkSearchPage(rule, snap.lines, appliedCategory)
             val currOcrTexts = extractScrollTexts(snap.lines)
             val ocrOverlap = RunnerPolicy.ocrLineOverlapRatio(prevOcrTexts, currOcrTexts)
             prevOcrTexts = currOcrTexts

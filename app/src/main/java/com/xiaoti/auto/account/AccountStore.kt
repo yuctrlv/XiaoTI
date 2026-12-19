@@ -64,6 +64,24 @@ object AccountStore {
         prefs(context).edit().putString("return_account", id).apply()
     }
 
+    /** 持久化首页当前选中的预览/执行账号，供后台定时服务与前台保持 100% 一致 */
+    fun selectedHomeAccountId(context: Context): String =
+        prefs(context).getString("selected_home_account", "").orEmpty()
+
+    fun setSelectedHomeAccountId(context: Context, id: String) {
+        prefs(context).edit().putString("selected_home_account", id).apply()
+    }
+
+    /** 定时上线唤醒策略（默认：单号启用台全造好再上线） */
+    fun wakePolicy(context: Context): WakePolicy {
+        val raw = prefs(context).getString("wake_policy", WakePolicy.PER_ACCOUNT_ALL_READY.name)
+        return runCatching { WakePolicy.valueOf(raw ?: "") }.getOrDefault(WakePolicy.PER_ACCOUNT_ALL_READY)
+    }
+
+    fun setWakePolicy(context: Context, policy: WakePolicy) {
+        prefs(context).edit().putString("wake_policy", policy.name).apply()
+    }
+
     fun setActiveAccount(context: Context, accountId: String) {
         update(context) { cfg ->
             if (accountId.isBlank() || cfg.findById(accountId) != null) {

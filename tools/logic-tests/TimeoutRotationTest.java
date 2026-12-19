@@ -1,6 +1,7 @@
 import com.xiaoti.auto.settings.AppSettings;
 import com.xiaoti.auto.account.*;
 import java.util.List;
+import kotlin.Pair;
 
 public class TimeoutRotationTest {
     static void check(boolean value) { if (!value) throw new AssertionError(); }
@@ -36,6 +37,30 @@ public class TimeoutRotationTest {
         check(manualCfg.resolveExecutionTargets("b").equals(List.of(b)));
         check(cfg.resolveExecutionTargets("b").equals(List.of(a, b)));
         check(new MultiAccountConfig(false, "", List.of()).resolveExecutionTargets("").isEmpty());
+        AccountProfilePolicy policy = AccountProfilePolicy.INSTANCE;
+        WakePolicy any = WakePolicy.ANY_STATION_READY;
+        WakePolicy per = WakePolicy.PER_ACCOUNT_ALL_READY;
+        WakePolicy all = WakePolicy.ALL_ACCOUNTS_READY;
+        List<Long> first = List.of(0L, 100L, 400L);
+        List<Long> second = List.of(200L, 300L);
+        List<List<Long>> groups = List.of(first, second, List.of());
+        var timed = List.of(new Pair<>(a, first), new Pair<>(b, second));
+        check(policy.nextAlarmMsByPolicy(groups, 100L, any) == 120200L);
+        check(policy.nextAlarmMsByPolicy(groups, 100L, per) == 120300L);
+        check(policy.nextAlarmMsByPolicy(groups, 100L, all) == 120400L);
+        check(policy.selectDueAccounts(timed, 100L, any).equals(List.of(a)));
+        check(policy.selectDueAccounts(timed, 100L, per).isEmpty());
+        check(policy.selectDueAccounts(timed, 300L, per).equals(List.of(b)));
+        check(policy.selectDueAccounts(timed, 300L, all).isEmpty());
+        check(policy.nextAlarmMsByPolicy(groups, 300L, per) == 120400L);
+        var unknown = List.of(new Pair<>(a, List.of(0L)), new Pair<>(b, List.<Long>of()));
+        for (WakePolicy mode : List.of(any, per, all)) {
+            check(policy.selectDueAccounts(timed, 400L, mode).equals(List.of(a, b)));
+            check(policy.selectDueAccounts(unknown, 100L, mode).equals(List.of(a)));
+            check(policy.selectDueAccounts(List.of(), 100L, mode).isEmpty());
+            check(policy.nextAlarmMsByPolicy(groups, 400L, mode) == 0L);
+            check(policy.nextAlarmMsByPolicy(List.of(List.of(0L)), 100L, mode) == 0L);
+        }
         System.out.println("Timeout and rotation checks passed");
     }
 }

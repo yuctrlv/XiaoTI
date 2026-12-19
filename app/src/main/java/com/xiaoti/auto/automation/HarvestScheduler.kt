@@ -18,6 +18,9 @@ import android.os.PowerManager
 import android.util.Log
 import com.xiaoti.auto.MainActivity
 import com.xiaoti.auto.R
+import com.xiaoti.auto.account.AccountProfilePolicy
+import com.xiaoti.auto.account.AccountStore
+import com.xiaoti.auto.rules.TemplateMatcher
 import com.xiaoti.auto.rules.AppStore
 import com.xiaoti.auto.rules.RunTargetStore
 import com.xiaoti.auto.settings.AppSettings
@@ -48,27 +51,43 @@ object HarvestScheduler {
     const val ACTION_HARVEST_ALARM = "com.xiaoti.auto.ACTION_HARVEST_ALARM"
     private const val REQ_CODE = 202612
 
-    @Synchronized
     fun enable(context: Context) {
+        rescheduleFromStoredTimers(context, enabling = true)
+    }
+
+    @Synchronized
+    fun rescheduleFromStoredTimers(
+        context: Context,
+        enabling: Boolean = false,
+        extraObservedFinishes: List<Long> = emptyList(),
+    ): Long {
         val settings = AppSettings.load(context)
-        val config = com.xiaoti.auto.account.AccountStore.reload(context)
-        if (config.missingTarget) {
+        if (!enabling && !settings.scheduleEnabled) return 0L
+        val cfg = AccountStore.reload(context)
+        val selectedId = AccountStore.selectedHomeAccountId(context)
+        val targets = cfg.resolveExecutionTargets(selectedId)
+        val policy = AccountStore.wakePolicy(context)
+        if (cfg.missingTarget) {
             clearAlarm(context, enabled = true)
-            return
+            return 0L
         }
-        val accounts = config.rotationAccounts
-        val stations = if (accounts.isEmpty()) settings.dfmStations else accounts.flatMap {
-            com.xiaoti.auto.account.AccountStore.loadAccountStations(context, it.id)
+        val groups = targets.map { account ->
+            AccountStore.loadAccountStations(context, account.id)
+                .filter { it.enabled }.map { it.finishAtMs }
+        }.toMutableList()
+        if (cfg.accounts.isEmpty()) {
+            groups.add(settings.dfmStations.filter { it.enabled }.map { it.finishAtMs })
+        }
+        if (extraObservedFinishes.isNotEmpty() && groups.size == 1) {
+            // 单号的现场计时归入同一组；多号已由各账号独立落盘至 AccountStore，避免混成虚拟分组导致提前唤醒。
+            groups[0] = groups[0] + extraObservedFinishes
         }
         val now = System.currentTimeMillis()
-        val earliest = com.xiaoti.auto.account.AccountProfilePolicy.nextAlarmMs(
-            stations.filter { it.enabled }.map { it.finishAtMs }, now,
-        )
-        if (earliest > 0L) {
-            scheduleAtExactMs(context, earliest, "制造倒计时", enabling = true)
-        } else {
-            clearAlarm(context, enabled = true)
-        }
+        val next = AccountProfilePolicy.nextAlarmMsByPolicy(groups, now, policy)
+        if (next > 0L) return scheduleAtExactMs(context, next, policy.label, enabling)
+        if (!enabling && settings.scheduleNextTriggerMs > now) return settings.scheduleNextTriggerMs
+        clearAlarm(context, enabled = true)
+        return 0L
     }
 
     @Synchronized
@@ -300,6 +319,9 @@ class HarvestForegroundService : Service() {
             return
         }
 
+        EventPopupTemplate.init(ctx)
+        TemplateMatcher.init(ctx)
+
         // 2. 加载目标应用
         val apps = AppStore.loadAll(ctx)
         val savedPkg = RunTargetStore.load(ctx)
@@ -344,6 +366,7 @@ class HarvestForegroundService : Service() {
             context = ctx,
             timeoutSec = settings.frameTimeout,
             retryCap = settings.maxRetry,
+            selectedAccountId = AccountStore.selectedHomeAccountId(ctx),
             prepareDisplay = {
                 val cfg = VirtualDisplayConfig.load(ctx)
                 if (!VirtualScreenClient.state.value.let { it.connected && it.displayId > 0 }) {
@@ -367,9 +390,11 @@ class HarvestForegroundService : Service() {
         }
         if (AutomationRunner.isRunning()) return
 
-        if (!AppSettings.load(ctx).scheduleEnabled) return
-
-        val nextMs = AppSettings.load(ctx).scheduleNextTriggerMs
+        val updated = AppSettings.load(ctx)
+        if (!updated.scheduleEnabled) return
+        val nextMs = if (updated.scheduleNextTriggerMs <= System.currentTimeMillis()) {
+            HarvestScheduler.rescheduleFromStoredTimers(ctx)
+        } else updated.scheduleNextTriggerMs
         val result = AutomationRunner.state.value
         AlertNotifier.notify(
             ctx,

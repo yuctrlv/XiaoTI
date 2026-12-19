@@ -24,15 +24,19 @@ data class StationPage(val station: String?, val hasList: Boolean) {
             "pharmacy" to listOf("甜药台", "世药台"),
         )
 
-        fun read(lines: List<OcrEngine.Line>): StationPage {
+        @JvmOverloads
+        fun read(lines: List<OcrEngine.Line>, activeCategory: String? = null): StationPage {
             val left = lines.filter { it.nx < 0.36f && it.ny < 0.23f }
-            return classify(left.filter { it.ny < 0.125f }.map { it.text }, left.map { it.text })
+            return classify(left.filter { it.ny < 0.125f }.map { it.text }, left.map { it.text }, activeCategory)
         }
 
-        fun classify(title: List<String>, header: List<String>): StationPage {
+        @JvmOverloads
+        fun classify(title: List<String>, header: List<String>, activeCategory: String? = null): StationPage {
             val bar = header.joinToString("|").replace(" ", "").replace("己解锁", "已解锁")
             val cues = listOf("价格", "品质", "已解锁").count { it in bar }
-            val hasList = "全部类型" in bar || cues >= 2 ||
+            val category = activeCategory?.replace(" ", "")
+            val categoryHit = !category.isNullOrBlank() && category in bar
+            val hasList = "全部类型" in bar || cues >= 2 || (categoryHit && cues >= 1) ||
                 (cues >= 1 && ("全部型" in bar || "全部类" in bar))
             val titles = title.map { it.replace(" ", "") }
             // 同一帧出现两个台名时，即使其中一个精确匹配，也不能据此点击。
@@ -41,7 +45,7 @@ data class StationPage(val station: String?, val hasList: Boolean) {
                     names.getValue(id) in text || (hasList && misreadTitles[id].orEmpty().any { it in text })
                 }
             }
-            return StationPage(station, hasList)
+            return StationPage(station, hasList || (categoryHit && station != null))
         }
     }
 }

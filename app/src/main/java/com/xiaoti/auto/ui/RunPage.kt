@@ -104,7 +104,7 @@ fun RunPage(
     val accounts by AccountStore.state.collectAsState()
     val rotation = accounts.rotationAccounts
     val previewList = accounts.previewAccounts
-    var viewedId by rememberSaveable { mutableStateOf("") }
+    var viewedId by rememberSaveable { mutableStateOf(AccountStore.selectedHomeAccountId(context)) }
     val viewed = accounts.previewAccount(viewedId)
     val recording by com.xiaoti.auto.account.AccountRecorder.state.collectAsState()
     val switchLocked = auto.running || recording.running
@@ -439,8 +439,9 @@ fun RunPage(
                             auto.running -> "停止并关闭副屏"
                             sessionOn -> "关闭副屏"
                             accounts.missingTarget -> "请在多号轮换中勾选账号"
-                            rotation.size == 1 -> "开始执行「${rotation.single().displayName}」"
-                            viewed != null -> "开始轮换（${rotation.size} 个账号）"
+                            accounts.enabled && rotation.size > 1 -> "开始轮换（${rotation.size} 个账号）"
+                            accounts.enabled && rotation.size == 1 -> "开始执行「${rotation.single().displayName}」"
+                            !accounts.enabled && viewed != null -> "开始执行「${viewed.displayName}」"
                             else -> "开始运行"
                         },
                         fontSize = 14.sp,
@@ -551,7 +552,13 @@ fun RunPage(
                                 text = account.displayName + if (account.id == accounts.activeAccountId) " · 当前" else "",
                                 selected = account.id == viewed.id,
                                 subtitle = badge,
-                                onClick = { viewedId = account.id },
+                                onClick = {
+                                    viewedId = account.id
+                                    AccountStore.setSelectedHomeAccountId(context, account.id)
+                                    if (!accounts.enabled && settings.scheduleEnabled) {
+                                        com.xiaoti.auto.automation.HarvestScheduler.rescheduleFromStoredTimers(context)
+                                    }
+                                },
                             )
                         }
                     }
@@ -649,7 +656,7 @@ fun RunPage(
                 }
                 LspDivider()
                 LspSwitchRow(
-                    title = if (viewed == null) "材料不足时自动购买补齐" else "材料不足时自动购买补齐（所有账号）",
+                    title = if (accounts.enabled && rotation.size > 1) "材料不足时自动购买补齐（所有账号）" else "材料不足时自动购买补齐",
                     summary = if (settings.autoBuyMaterials) "开启后缺材料将自动点击补齐，请注意哈夫币余额" else "关闭时遇到缺材料将跳过当前台子并发通知提醒",
                     checked = settings.autoBuyMaterials,
                     enabled = !switchLocked,

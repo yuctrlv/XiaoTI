@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.zIndex
 import com.xiaoti.auto.account.AccountStore
 import com.xiaoti.auto.automation.AutomationRunner
+import com.xiaoti.auto.automation.EventPopupTemplate
 import com.xiaoti.auto.automation.HarvestScheduler
 import com.xiaoti.auto.automation.RunLog
 import com.xiaoti.auto.rules.AppProfile
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         ShizukuGate.init()
         AccountStore.init(applicationContext)
+        EventPopupTemplate.init(applicationContext)
         VirtualScreenClient.init(applicationContext)
         Thread({ TemplateMatcher.init(applicationContext) }, "opencv-init").start()
 

@@ -14,6 +14,14 @@ fun main() {
     }
     fun hits(lines: List<Line>) = Matcher.hits(rules, lines, 0.7f)
     val bar = listOf(line("价格", .12f), line("已解锁", .19f), line("品质 |全部型", .12f))
+    val optics = listOf(line("技术中心", .05f), line("瞄具", .16f), line("价格", .16f))
+    check(StationPage.read(optics, "瞄具").accepts("tech"))
+    check(!StationPage.read(optics).hasList)
+    check(!StationPage.read(optics, "头盔").hasList)
+    check(StationPage.read(optics.dropLast(1), "瞄具").accepts("tech"))
+    check(!StationPage.read(optics + line("工作台", .06f), "瞄具").accepts("tech"))
+    check(!StationPage.read(optics.drop(1), "瞄具").accepts("tech"))
+    check(StationPage.classify(listOf("防具台"), listOf("头盔", "品质"), "头盔").accepts("armor"))
     val tech = listOf(line("人技术中心", .05f), line(scope, .29f)) + bar
     check(hits(tech).single().target?.text == scope)
     check(hits(tech + line(ammo, .39f)).single().rule.id == "tech")
