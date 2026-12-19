@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         HarvestScheduler.migrateInterval(this)
+        HarvestScheduler.ensureAlarmRegistered(this)
         enableEdgeToEdge()
         ShizukuGate.init()
         AccountStore.init(applicationContext)

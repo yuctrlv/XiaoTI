@@ -50,6 +50,7 @@ object HarvestScheduler {
     private const val TAG = "XiaoTi-Schedule"
     const val ACTION_HARVEST_ALARM = "com.xiaoti.auto.ACTION_HARVEST_ALARM"
     private const val REQ_CODE = 202612
+    internal const val ALARM_EARLY_TOLERANCE_MS = 30_000L
 
     fun enable(context: Context) {
         rescheduleFromStoredTimers(context, enabling = true)
@@ -158,13 +159,28 @@ object HarvestScheduler {
         clearAlarm(context, enabled = false)
     }
 
-    /** 仅消费已到期的那一次，避免旧广播或漏跑弹窗清除更新的预约。 */
+    /** 仅消费已到期的那一次（允许系统闹钟提前最多 30 秒唤醒），避免旧广播或漏跑弹窗清除更新的预约。 */
     @Synchronized
     fun consumeDue(context: Context): Boolean {
         val cfg = AppSettings.load(context)
-        if (!cfg.scheduleEnabled || cfg.scheduleNextTriggerMs !in 1L..System.currentTimeMillis()) return false
+        if (!cfg.scheduleEnabled || cfg.scheduleNextTriggerMs !in 1L..(System.currentTimeMillis() + ALARM_EARLY_TOLERANCE_MS)) return false
         clearAlarm(context, enabled = true)
         return true
+    }
+
+    /** App 升级覆盖安装或冷启动时确保未来预约已真实挂回系统 AlarmManager（防止系统 pi_cancelled 后无声失效） */
+    @Synchronized
+    fun ensureAlarmRegistered(context: Context) {
+        val settings = AppSettings.load(context)
+        if (!settings.scheduleEnabled) return
+        val now = System.currentTimeMillis()
+        if (settings.scheduleNextTriggerMs > now) {
+            updateQuietHours(context)
+        } else if (settings.scheduleNextTriggerMs > 0L) {
+            setOverduePending(context, true)
+        } else {
+            rescheduleFromStoredTimers(context)
+        }
     }
 
     private fun clearAlarm(context: Context, enabled: Boolean) {
@@ -223,22 +239,23 @@ class HarvestAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         HarvestScheduler.migrateInterval(context)
-        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) return
         val settings = AppSettings.load(context)
         RunLog.init(context, settings.runLog)
 
-        if (action == Intent.ACTION_BOOT_COMPLETED) {
-            if (settings.scheduleEnabled && settings.scheduleNextTriggerMs > System.currentTimeMillis()) {
-                HarvestScheduler.updateQuietHours(context)
-            } else if (settings.scheduleEnabled && settings.scheduleNextTriggerMs > 0L) {
-                HarvestScheduler.setOverduePending(context, true)
-            }
+        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            HarvestScheduler.ensureAlarmRegistered(context)
             return
         }
 
         if (action != HarvestScheduler.ACTION_HARVEST_ALARM) return
-        if (!settings.scheduleEnabled || settings.scheduleNextTriggerMs !in 1L..System.currentTimeMillis()) return
+        if (!settings.scheduleEnabled ||
+            settings.scheduleNextTriggerMs !in 1L..(System.currentTimeMillis() + HarvestScheduler.ALARM_EARLY_TOLERANCE_MS)
+        ) {
+            RunLog.record(RunLog.Kind.SYS, text = "⏰ 收到定时广播但当前无到期预约，已忽略")
+            return
+        }
 
+        RunLog.record(RunLog.Kind.SYS, text = "⏰ 系统闹钟到点唤醒，正在拉起后台定时收菜服务…")
         val svc = Intent(context, HarvestForegroundService::class.java)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -289,7 +306,9 @@ class HarvestForegroundService : Service() {
         val settings = AppSettings.load(ctx)
         RunLog.init(ctx, settings.runLog)
         com.xiaoti.auto.profit.ProfitRepository.init(ctx)
-        if (!settings.scheduleEnabled || settings.scheduleNextTriggerMs !in 1L..System.currentTimeMillis()) return
+        if (!settings.scheduleEnabled ||
+            settings.scheduleNextTriggerMs !in 1L..(System.currentTimeMillis() + HarvestScheduler.ALARM_EARLY_TOLERANCE_MS)
+        ) return
         if (AutomationRunner.isRunning()) {
             HarvestScheduler.consumeDue(ctx)
             return
