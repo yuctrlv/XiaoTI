@@ -1026,7 +1026,7 @@ object AutomationRunner {
 
             // 消费外部「调试同步进度」请求（例如在规则页三阶段测试成功 → 直接跳到三阶段）
             val jump = pendingJump
-            if (jump != null && jump.packageName == profile.packageName && jump.taskId == task.id) {
+            if (gate.confirming == null && jump != null && jump.packageName == profile.packageName && jump.taskId == task.id) {
                 pendingJump = null
                 val sync = RunnerPolicy.computeSyncJump(steps.map { it.id }, jump.ruleId, jump.alreadyActed)
                 if (sync != null) {
@@ -1070,6 +1070,10 @@ object AutomationRunner {
             }
 
             // 消费「跳过当前步」指令（人工确认提醒页已处理，或用户主动跳过卡住的步骤）
+            if (gate.confirming != null && skipRequested) {
+                skipRequested = false
+                resumeRequested = true
+            }
             if (skipRequested) {
                 skipRequested = false
                 resumeRequested = false
@@ -1156,7 +1160,8 @@ object AutomationRunner {
                     }
                 }
                 val isStationStage = steps.any { it.bindStation.isNotBlank() }
-                if (isStationStage) {
+                gate.confirming?.resetSamples()
+                if (isStationStage && gate.confirming == null) {
                     val returnedToOverview = withTimeoutOrNull(15_000L) { navigateBackToBlacksiteIfNeeded(task.id) } == true
                     if (returnedToOverview) {
                         // 回到特勤处总览页后重置本台指针，自动重新点击本台领取/进入，无需用户手动翻回！
@@ -1178,7 +1183,10 @@ object AutomationRunner {
                 continue
             }
 
-            val step = steps[index]
+            val confirmation = gate.confirming
+            val step = if (confirmation == null) steps[index] else steps[index].copy(
+                name = "核对${StationPage.names[confirmation.station]}倒计时", optionalStep = false, stepTimeoutSec = 15,
+            )
             if (_state.value.stepName != step.displayName || _state.value.progress.action.isNotEmpty()) {
                 _state.value = _state.value.copy(
                     stepName = step.displayName, stepRuleId = step.id, stepIndex = index,
@@ -1257,11 +1265,15 @@ object AutomationRunner {
             window.begin("${step.id}:$index:$currentLoopRound", android.os.SystemClock.elapsedRealtime())
             fun remaining() = window.remaining(android.os.SystemClock.elapsedRealtime(), step.stepTimeoutSec, timeoutSec)
             fun timeoutStep() {
-                if (!gate.awaitingOverview && step.optionalStep && step.bindRole != "craft_slot") {
+                if (!gate.awaitingOverview && step.optionalStep && step.bindRole != "craft_slot" && !step.isProduction()) {
                     advance("可选步骤未出现")
                     return
                 }
-                val msg = if (gate.awaitingOverview) "未确认特勤处总览，已停止切换制造台" else "「${step.displayName}」识别超时（${window.limitSeconds(step.stepTimeoutSec, timeoutSec)} 秒）"
+                val msg = when {
+                    confirmation != null -> "未确认${StationPage.names[confirmation.station]}倒计时。请查看特勤处总览，继续时只核对，不重复生产"
+                    gate.awaitingOverview -> "未确认特勤处总览，已停止切换制造台"
+                    else -> "「${step.displayName}」识别超时（${window.limitSeconds(step.stepTimeoutSec, timeoutSec)} 秒）"
+                }
                 pauseAndAwaitUser(task, step, index, steps.size, PauseReason.TIMEOUT, msg, taps)
             }
             if (remaining() == 0L) {
@@ -1291,7 +1303,7 @@ object AutomationRunner {
                 timeoutStep()
                 continue
             }
-            window.observeLoading(RunnerPolicy.isGameLoadingText(snap.text))
+            if (confirmation == null) window.observeLoading(RunnerPolicy.isGameLoadingText(snap.text))
             if (pausedFlag || !isActive) continue
             if (RunLog.enabled) {
                 val screenText = snap.lines.map { it.text }
@@ -1369,6 +1381,18 @@ object AutomationRunner {
                     delay(650)
                     continue
                 }
+            }
+
+            // 点击生产后只允许确认这一台，不能前瞻跳步、重试生产或触发其他页面的点击。
+            if (confirmation != null) {
+                val seconds = checkProductionFrame(confirmation, step, steps, jpeg, snap, window)
+                if (seconds != null && remaining() > 0 && !pausedFlag && isActive) {
+                    saveObservedTime(confirmation.station, seconds)
+                    gate.confirming = null
+                    advance("已确认${StationPage.names[confirmation.station]}正在制造，剩余 ${seconds} 秒")
+                }
+                delay(TICK_MS)
+                continue
             }
 
             // Never compete with an existing action, blocker, or a manufacturing step.
@@ -1739,6 +1763,12 @@ object AutomationRunner {
                             appContext?.let {
                                 ProgressStore.save(it, ProgressStore.Progress(profile.packageName, task.id, step.id))
                             }
+                            if (step.isProduction()) {
+                                gate.confirming = ProductionCheck(step.bindStation)
+                                window.reset()
+                                RunLog.record(RunLog.Kind.ACT, ruleId = step.id, text = "已点击生产，等待总览确认，尚未写入计时")
+                                continue
+                            }
                             if (step.chain.isNotEmpty()) {
                                 val chainTaps = executeChain(profile, task, step, index, steps.size, taps)
                                 if (chainTaps < 0) {
@@ -2074,6 +2104,7 @@ object AutomationRunner {
         val station = steps.firstOrNull { it.bindStation in StationPage.names }?.bindStation
         var attempts = 0
         var waitingFrames = 0
+        var confirming: ProductionCheck? = null
     }
 
     private suspend fun StationGate.check(taskId: String, snap: Analyzer.Snapshot, step: ScreenRule,
@@ -2241,27 +2272,7 @@ object AutomationRunner {
                         levelsSyncedThisRun = true
                         appContext?.let { syncStationLevelsFromOverview(it, full) }
                     }
-                    val roi = RunnerPolicy.computeRoiRect(
-                        full.width, full.height, rule.useSearchRegion,
-                        rule.roiLeft, rule.roiTop, rule.roiRight, rule.roiBottom,
-                    )
-                    val crop = if (roi.applied) {
-                        android.graphics.Bitmap.createBitmap(full, roi.left, roi.top, roi.width, roi.height)
-                    } else full
-                    // 总览页倒计时小字像素较低，裁出小图后放大 2.5 倍再送 ML Kit OCR，识别率显著提升
-                    val ocrInput = if (crop.width in 1..600 || crop.height in 1..200) {
-                        android.graphics.Bitmap.createScaledBitmap(
-                            crop,
-                            (crop.width * 2.5f).toInt().coerceAtLeast(1),
-                            (crop.height * 2.5f).toInt().coerceAtLeast(1),
-                            true,
-                        )
-                    } else crop
-                    val ocrLines = runCatching { com.xiaoti.auto.ocr.OcrEngine.recognize(ocrInput).lines }.getOrDefault(emptyList())
-                    if (ocrInput !== crop) ocrInput.recycle()
-                    if (crop !== full) crop.recycle()
-                    full.recycle()
-                    val joined = ocrLines.joinToString(" ") { it.text }
+                    val joined = try { readClockText(full, rule) } finally { full.recycle() }
                     countdownRaw = joined
                     sec = RunnerPolicy.parseCountdownSeconds(joined)
                     if (sec <= 0L) {
@@ -2270,14 +2281,7 @@ object AutomationRunner {
                 }
             }
             if (sec > 0L) {
-                if (rule.bindStation.isBlank() || stationAccount.get() == null) {
-                    observedFinishTimes.add(System.currentTimeMillis() + sec * 1000L)
-                }
-                appContext?.let { ctx ->
-                    if (rule.bindStation.isNotBlank()) {
-                        updateStationFinishAt(ctx, rule.bindStation, System.currentTimeMillis() + sec * 1000L)
-                    }
-                }
+                saveObservedTime(rule.bindStation, sec)
                 RunLog.record(RunLog.Kind.ACT, ruleId = rule.id, score = hit.score, text = "⏱️ 识别到剩余时间：${sec / 3600}h${(sec % 3600) / 60}m（${sec}秒）[原文:$countdownRaw]")
                 if (rule.bindRole == "craft_busy") {
                     if (rule.fixedNx >= 0f && rule.fixedNy >= 0f) {
@@ -2323,13 +2327,7 @@ object AutomationRunner {
             true
         }
 
-        RuleAct.TAP -> {
-            val ok = tapTarget(hit)
-            if (ok && rule.id.startsWith("rule_produce_") && rule.bindStation.isNotBlank()) {
-                appContext?.let { ctx -> recordNewCraftDuration(ctx, rule.bindStation) }
-            }
-            ok
-        }
+        RuleAct.TAP -> tapTarget(hit)
 
         RuleAct.NOTIFY_AND_TAP -> {
             val text = hit.rule.notifyText.ifBlank { "已命中「${hit.rule.displayName}」，正在自动点击" }
@@ -2352,20 +2350,72 @@ object AutomationRunner {
         }
     }
 
-    /** 刚点击「生产」开始新制造时，按该道具耗时立即推算预计完成时间并记入倒计时调度 */
-    private fun recordNewCraftDuration(ctx: Context, stationId: String) {
-        val cfg = stationSettings(ctx)
-        val st = cfg.dfmStations.firstOrNull { it.id == stationId } ?: return
-        val wanted = st.effectiveSelectedItem()
-        val item = com.xiaoti.auto.profit.ProfitRepository.state.value.itemsByStation[stationId]
-            ?.firstOrNull { it.name.equals(wanted, ignoreCase = true) }
-        val durSec = item?.durationsByLevel?.get(st.level)
-            ?: item?.durationsByLevel?.values?.minOrNull()
-            ?: 0
-        if (durSec > 0) {
-            if (stationAccount.get() == null) observedFinishTimes.add(System.currentTimeMillis() + durSec * 1000L)
-            updateStationFinishAt(ctx, stationId, System.currentTimeMillis() + durSec * 1000L)
+    private fun ScreenRule.isProduction() =
+        bindStation in StationPage.names && id == "rule_produce_$bindStation"
+
+    private fun saveObservedTime(station: String, seconds: Long) {
+        val finishAt = System.currentTimeMillis() + seconds * 1000L
+        if (station.isBlank() || stationAccount.get() == null) observedFinishTimes.add(finishAt)
+        if (station.isNotBlank()) appContext?.let { updateStationFinishAt(it, station, finishAt) }
+    }
+
+    private suspend fun readClockText(full: android.graphics.Bitmap, rule: ScreenRule): String {
+        val roi = RunnerPolicy.computeRoiRect(
+            full.width, full.height, rule.useSearchRegion,
+            rule.roiLeft, rule.roiTop, rule.roiRight, rule.roiBottom,
+        )
+        val crop = if (roi.applied) {
+            android.graphics.Bitmap.createBitmap(full, roi.left, roi.top, roi.width, roi.height)
+        } else full
+        // 总览页倒计时小字像素较低，裁出小图后放大 2.5 倍再送 ML Kit OCR，识别率显著提升
+        val ocrInput = if (crop.width in 1..600 || crop.height in 1..200) {
+            android.graphics.Bitmap.createScaledBitmap(
+                crop,
+                (crop.width * 2.5f).toInt().coerceAtLeast(1),
+                (crop.height * 2.5f).toInt().coerceAtLeast(1),
+                true,
+            )
+        } else crop
+        return try {
+            OcrEngine.recognize(ocrInput).lines.joinToString(" ") { it.text }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        } finally {
+            if (ocrInput !== crop) ocrInput.recycle()
+            if (crop !== full) crop.recycle()
         }
+    }
+
+    private suspend fun checkProductionFrame(
+        check: ProductionCheck, step: ScreenRule, steps: List<ScreenRule>, jpeg: ByteArray,
+        snap: Analyzer.Snapshot, window: RecognitionWindow,
+    ): Long? {
+        if (snap.error.isNotBlank() || pausedFlag) return null
+        val station = check.station
+        val now = android.os.SystemClock.elapsedRealtime()
+        val overview = isBlacksiteOverview(snap.lines)
+        if (!overview) {
+            val back = step.chain.singleOrNull { it.id == "ch_back_$station" } ?: return null
+            if (window.elapsed(now) < back.waitMs || back.fixedNx < 0f || back.fixedNy < 0f) return null
+            val page = StationPage.read(snap.lines)
+            if (page.hasList && check.takeBackAction(page.station, overview)) {
+                val sent = VirtualScreenClient.tap(back.fixedNx, back.fixedNy)
+                RunLog.record(RunLog.Kind.ACT, ruleId = step.id, text = "生产后返回总览，已发送=$sent")
+            }
+            return null
+        }
+        val clock = steps.singleOrNull { it.act == RuleAct.READ_COUNTDOWN && it.bindStation == station && it.hasValidRoi }
+            ?: return null
+        val text = withTimeoutOrNull(window.remaining(now, step.stepTimeoutSec, timeoutSec)) {
+            val full = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return@withTimeoutOrNull ""
+            try { readClockText(full, clock) } finally { full.recycle() }
+        } ?: return null
+        val seconds = check.observe(clock.bindStation, text, now)
+        RunLog.record(RunLog.Kind.OCR, ruleId = clock.id,
+            text = "${StationPage.names[station]}开工核对「${text.take(32)}」${if (seconds == null) "等待倒计时变化" else "已确认"}")
+        return seconds
     }
 
     /**
