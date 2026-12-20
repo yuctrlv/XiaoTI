@@ -46,7 +46,7 @@ object VirtualScreenClient {
 
     private const val TAG = "XiaoTi-Client"
     private const val SERVICE_TAG = "xiaoti-virtual-display"
-    private const val SERVICE_VERSION = 19
+    private const val SERVICE_VERSION = 20
 
     private const val PREVIEW_INTERVAL_MS = 55L // ~18 FPS 丝滑预览
     private const val IDLE_INTERVAL_MS = 280L   // 预览关闭时低功耗更新原始帧

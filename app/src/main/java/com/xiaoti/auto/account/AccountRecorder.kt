@@ -117,6 +117,11 @@ object AccountRecorder {
                     delay(400)
                     VirtualScreenClient.launchPackage(pkg)
                     delay(1800)
+                } else if (mainMode && VirtualScreenClient.getForegroundPackage() != pkg) {
+                    // 主屏模式复用已有 displayId=0 时，若当前停留在小替或桌面，必须重新拉起游戏
+                    updateStatus(running = true, msg = "正在切回游戏准备扫描…")
+                    VirtualScreenClient.launchPackage(pkg)
+                    delay(1400)
                 }
 
                 if (target != null) {
@@ -181,9 +186,17 @@ object AccountRecorder {
                                     relayMissCount = 0
                                     frameOnMainRelay = true
                                     report = mainReport
-                                } else if (mainQqRelayActive && ++relayMissCount >= 2) {
+                                } else if (mainQqRelayActive) {
+                                    if (++relayMissCount < 3) {
+                                        delay(POLL_MS)
+                                        continue
+                                    }
                                     mainQqRelayActive = false
+                                    relayMissCount = 0
                                 }
+                            } else if (mainQqRelayActive) {
+                                delay(POLL_MS)
+                                continue
                             }
                         } else if (mainQqRelayActive) {
                             mainQqRelayActive = false
@@ -279,8 +292,9 @@ object AccountRecorder {
                                     lastActionKey = "login_qq"; sameCount = 1
                                 }
                                 updateStatus(running = true, msg = "登录页 → 自动点击「QQ登录」…")
-                                tapHumanized(qqPt, humanize)
-                                lastLoginQqTapAtMs = android.os.SystemClock.elapsedRealtime()
+                                if (tapHumanized(qqPt, humanize)) {
+                                    lastLoginQqTapAtMs = android.os.SystemClock.elapsedRealtime()
+                                }
                                 delay(1800)
                             } else {
                                 delay(POLL_MS)
@@ -383,7 +397,7 @@ object AccountRecorder {
     private fun guardAndCount(key: String, lastKey: String, count: Int): Boolean =
         !(key == lastKey && count >= MAX_SAME_RETRY)
 
-    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel, onMainRelay: Boolean = false) {
+    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel, onMainRelay: Boolean = false): Boolean {
         val radius = when (level) {
             AppSettings.HumanizeLevel.OFF -> 0f
             AppSettings.HumanizeLevel.STANDARD -> 0.005f
@@ -400,7 +414,7 @@ object AccountRecorder {
         } else {
             pt.nx to pt.ny
         }
-        if (onMainRelay) {
+        return if (onMainRelay) {
             VirtualScreenClient.tapMainScreen(hx, hy)
         } else {
             VirtualScreenClient.tap(hx, hy)

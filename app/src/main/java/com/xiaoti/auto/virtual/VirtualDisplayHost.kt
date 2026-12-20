@@ -60,9 +60,7 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     @Volatile
     private var mainDisplayMode: Boolean = false
     @Volatile
-    private var lastMainFrameW: Int = 0
-    @Volatile
-    private var lastMainFrameH: Int = 0
+    private var lastMainFrameSize: Pair<Int, Int>? = null
 
     /** 记录本次副屏里拉起过的包名，关闭副屏时一并彻底清理 */
     private val launchedPackages = linkedSetOf<String>()
@@ -162,11 +160,11 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         }
     }
 
-    /** 主屏（Display 0）当前的真实旋转后宽高（优先取最近主屏截图分辨率，兜底 Display.getRealSize） */
+    /** 主屏（Display 0）当前的真实旋转后宽高（优先取最近主屏截图原子快照，兜底 Display.getRealSize） */
     private fun mainDisplayLogicalSize(): Pair<Int, Int> {
-        val fw = lastMainFrameW
-        val fh = lastMainFrameH
-        if (fw > 0 && fh > 0) return fw to fh
+        lastMainFrameSize?.let { (fw, fh) ->
+            if (fw > 0 && fh > 0) return fw to fh
+        }
         val pt = android.graphics.Point()
         val ok = runCatching {
             @Suppress("DEPRECATION")
@@ -176,13 +174,12 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         return if (ok) pt.x to pt.y else 1080 to 2400
     }
 
-    /** 切换到主屏直跑模式（直接操作 Display 0，不建虚拟副屏，兼容 Android 8/9 老机及 HyperOS） */
+    /** 切换到主屏直跑模式（直接操作 Display 0，不建虚拟副屏，用于副屏不兼容的机型） */
     fun attachMainDisplay(): Int {
         destroy()
         mainDisplayMode = true
         displayId = Display.DEFAULT_DISPLAY
-        lastMainFrameW = 0
-        lastMainFrameH = 0
+        lastMainFrameSize = null
         captureOriginalAutoRotateIfNeeded()
         val pt = android.graphics.Point()
         val metrics = android.util.DisplayMetrics()
@@ -568,8 +565,26 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     fun tap(targetDisplayId: Int, nx: Float, ny: Float): Boolean =
         tapEx(targetDisplayId, nx, ny).startsWith("OK")
 
+    /** 校验主屏（Display 0）当前顶层应用是否允许被自动化点击，防止用户切回微信/桌面后被误点 */
+    private fun isMainForegroundAllowedForRun(allowQqOnly: Boolean = false): Pair<Boolean, String> {
+        val fg = topPackageOnMainDisplay()
+        if (fg.isBlank()) return true to ""
+        if (allowQqOnly) {
+            return (fg == "com.tencent.mobileqq") to fg
+        }
+        val allowed = fg == "com.tencent.mobileqq" ||
+            fg == "com.tencent.tmgp.dfm" ||
+            synchronized(launchedPackages) { fg in launchedPackages }
+        return allowed to fg
+    }
+
     /** 在不干扰虚拟副屏的前提下，临时向主屏（Display 0）注入一次点击（用于 HyperOS 跨屏 QQ 授权接力） */
     fun tapMainScreenEx(nx: Float, ny: Float): String {
+        val (okFg, fg) = isMainForegroundAllowedForRun(allowQqOnly = true)
+        if (!okFg) {
+            Log.w(TAG, "主屏已离开 QQ 授权页（当前=$fg），已丢弃本次主屏接力点击")
+            return "FAIL: 主屏已离开 QQ（当前：$fg）"
+        }
         val (lw, lh) = mainDisplayLogicalSize()
         return tapOnDisplayId(Display.DEFAULT_DISPLAY, lw, lh, nx, ny, label = "主屏接力")
     }
@@ -577,6 +592,13 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     fun tapEx(targetDisplayId: Int, nx: Float, ny: Float): String {
         val realId = liveDisplayId()
         if (realId < 0) return "FAIL: 找不到副屏（liveDisplayId<0）"
+        if (mainDisplayMode) {
+            val (okFg, fg) = isMainForegroundAllowedForRun(allowQqOnly = false)
+            if (!okFg) {
+                Log.w(TAG, "主屏直跑已切离目标应用（当前=$fg），已跳过本次点击")
+                return "FAIL: 主屏已切至其他应用（$fg），暂停点击"
+            }
+        }
         val (lw, lh) = logicalSize()
         return tapOnDisplayId(realId, lw, lh, nx, ny, label = if (realId == Display.DEFAULT_DISPLAY) "主屏" else "副屏")
     }
@@ -636,6 +658,13 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     fun swipe(targetDisplayId: Int, nx1: Float, ny1: Float, nx2: Float, ny2: Float, durationMs: Int): Boolean {
         val realId = liveDisplayId()
         if (realId < 0) return false
+        if (mainDisplayMode) {
+            val (okFg, fg) = isMainForegroundAllowedForRun(allowQqOnly = false)
+            if (!okFg) {
+                Log.w(TAG, "主屏直跑已切离目标应用（当前=$fg），已跳过本次滑动")
+                return false
+            }
+        }
         val (lw, lh) = logicalSize()
         val x1 = nx1.coerceIn(0f, 1f) * lw
         val y1 = ny1.coerceIn(0f, 1f) * lh
@@ -829,8 +858,7 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
             display = null
             imageReader = null
             mainDisplayMode = false
-            lastMainFrameW = 0
-            lastMainFrameH = 0
+            lastMainFrameSize = null
             displayId = -1
             Log.i(TAG, "虚拟屏已销毁")
         }
@@ -852,16 +880,54 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         }
     }
 
+    /** 带 3 秒超时与自动流清理的子进程执行，防止 screencap 异常卡死永久占锁 */
+    private fun execStdoutWithTimeout(cmd: Array<String>, timeoutMs: Long = 3_000L): ByteArray? {
+        var proc: Process? = null
+        return try {
+            proc = ProcessBuilder(*cmd).start()
+            val p = proc
+            // 后台排空 stderr 避免管道写满阻塞
+            val errDrainer = Thread { runCatching { p.errorStream.use { it.readBytes() } } }.apply {
+                isDaemon = true
+                start()
+            }
+            var outBytes: ByteArray? = null
+            val reader = Thread {
+                outBytes = runCatching { p.inputStream.use { it.readBytes() } }.getOrNull()
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val finished = p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!finished) {
+                p.destroyForcibly()
+                Log.w(TAG, "命令超时（>${timeoutMs}ms）已强杀：${cmd.joinToString(" ")}")
+                return null
+            }
+            reader.join(500)
+            errDrainer.join(200)
+            if (p.exitValue() == 0) outBytes else null
+        } catch (t: Throwable) {
+            Log.w(TAG, "执行命令异常：${cmd.joinToString(" ")} | ${t.message}")
+            null
+        } finally {
+            proc?.let { p ->
+                runCatching { p.inputStream.close() }
+                runCatching { p.errorStream.close() }
+                runCatching { p.outputStream.close() }
+                if (p.isAlive) runCatching { p.destroyForcibly() }
+            }
+        }
+    }
+
     /**
      * 极速抓取主屏原始 RGBA 帧并直接抽样缩放到目标尺寸（免去 14MB 大图分配与整图缩放），
-     * 同时记录未缩放的真实物理宽高供点击坐标换算；异常时自动回退 screencap -p。
+     * 同时原子记录未缩放的真实物理宽高供点击坐标换算；异常或超时自动回退 screencap -p。
      */
     private fun captureMainScreenBitmap(maxLong: Float = 1600f, scale: Float = 1.0f): Bitmap? {
         runCatching {
-            val proc = Runtime.getRuntime().exec(arrayOf("screencap"))
-            val raw = proc.inputStream.readBytes()
-            val exit = proc.waitFor()
-            if (exit == 0 && raw.size >= 16) {
+            val raw = execStdoutWithTimeout(arrayOf("screencap"), timeoutMs = 3_000L)
+            if (raw != null && raw.size >= 16) {
                 fun le32(off: Int): Int =
                     (raw[off].toInt() and 0xFF) or
                         ((raw[off + 1].toInt() and 0xFF) shl 8) or
@@ -874,8 +940,7 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
                     val expectedPixels = w.toLong() * h.toLong() * 4L
                     val headerSize = raw.size.toLong() - expectedPixels
                     if (headerSize == 12L || headerSize == 16L) {
-                        lastMainFrameW = w
-                        lastMainFrameH = h
+                        lastMainFrameSize = w to h
                         val hdr = headerSize.toInt()
                         val clampedScale = scale.coerceIn(0.25f, 1.0f)
                         val longSide = maxOf(w, h).toFloat()
@@ -908,14 +973,11 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
             }
         }
         return runCatching {
-            val process = Runtime.getRuntime().exec(arrayOf("screencap", "-p"))
-            val pngBytes = process.inputStream.readBytes()
-            val exit = process.waitFor()
-            if (exit != 0 || pngBytes.isEmpty()) return@runCatching null
+            val pngBytes = execStdoutWithTimeout(arrayOf("screencap", "-p"), timeoutMs = 4_000L)
+            if (pngBytes == null || pngBytes.isEmpty()) return@runCatching null
             val bmp = android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
                 ?: return@runCatching null
-            lastMainFrameW = bmp.width
-            lastMainFrameH = bmp.height
+            lastMainFrameSize = bmp.width to bmp.height
             val clampedScale = scale.coerceIn(0.25f, 1.0f)
             val longSide = maxOf(bmp.width, bmp.height).toFloat()
             val finalScale = minOf(clampedScale, if (longSide > maxLong) maxLong / longSide else 1f)
@@ -957,27 +1019,39 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         }
     }
 
-    fun getForegroundPackage(): String {
-        // 优先查询 Display 0 顶层任务，确保副屏运行游戏时仍能精准读出主屏前台包名（如 HyperOS 弹出的 com.tencent.mobileqq）
-        val mainTop = queryTasks(Display.DEFAULT_DISPLAY)
-            .firstOrNull()
-            ?.let { packagesOfTask(it).firstOrNull() }
-            .orEmpty()
-        if (mainTop.isNotBlank() &&
-            mainTop != "com.xiaoti.auto" &&
-            !mainTop.contains("launcher", ignoreCase = true) &&
-            !mainTop.contains("systemui", ignoreCase = true)
-        ) {
-            return mainTop
+    /** 严格读取 Display 0（主屏）顶层任务包名；绝不把副屏里的应用误报成主屏前景 */
+    private fun topPackageOnMainDisplay(): String {
+        val mainTasks = queryTasks(Display.DEFAULT_DISPLAY)
+        if (mainTasks.isNotEmpty()) {
+            return packagesOfTask(mainTasks.first()).firstOrNull().orEmpty()
         }
+        return ""
+    }
+
+    fun getForegroundPackage(): String {
+        val mainTasks = queryTasks(Display.DEFAULT_DISPLAY)
+        if (mainTasks.isNotEmpty()) {
+            val mainTop = packagesOfTask(mainTasks.first()).firstOrNull().orEmpty()
+            return if (mainTop.isNotBlank() &&
+                mainTop != "com.xiaoti.auto" &&
+                !mainTop.contains("launcher", ignoreCase = true) &&
+                !mainTop.contains("systemui", ignoreCase = true)
+            ) {
+                mainTop
+            } else {
+                // 主屏明确处于桌面/小替/系统界面，直接返回空，绝不退回跨屏 dumpsys 误读副屏中的 QQ
+                ""
+            }
+        }
+        // 仅在老系统 queryTasks 不可用且无虚拟副屏时兜底 dumpsys
+        if (display != null && !mainDisplayMode) return ""
         return runCatching {
-            val p = Runtime.getRuntime().exec(
+            val out = execStdoutWithTimeout(
                 arrayOf("sh", "-c", "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 5"),
-            )
-            val text = p.inputStream.bufferedReader().readText()
-            p.waitFor()
+                timeoutMs = 2_000L,
+            )?.toString(Charsets.UTF_8).orEmpty()
             val regex = Regex("""([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/[a-zA-Z0-9_.$]+""")
-            regex.findAll(text)
+            regex.findAll(out)
                 .map { it.groupValues[1] }
                 .firstOrNull { pkg ->
                     pkg != "com.xiaoti.auto" &&

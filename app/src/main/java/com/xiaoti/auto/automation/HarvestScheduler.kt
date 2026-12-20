@@ -406,6 +406,11 @@ class HarvestForegroundService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        // 防止解锁广播与延迟重试同时拉起两个并发协程，后启动的提前退出误停正在执行的前台服务
+        if (!activeRun.compareAndSet(false, true)) {
+            Log.i("XiaoTi-Schedule", "定时收菜服务已在运行，合并忽略重复拉起")
+            return START_NOT_STICKY
+        }
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "XiaoTi:HarvestLock")
         runCatching { wakeLock?.acquire(16 * 60_000L) }
@@ -413,9 +418,10 @@ class HarvestForegroundService : Service() {
             try {
                 runScheduledHarvest()
             } finally {
+                activeRun.set(false)
                 runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf(startId)
+                stopSelf()
             }
         }
         return START_NOT_STICKY
@@ -604,6 +610,7 @@ class HarvestForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        activeRun.set(false)
         scope.cancel()
         super.onDestroy()
     }
@@ -611,5 +618,6 @@ class HarvestForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "xiaoti_harvest_schedule"
         private const val NOTIF_ID = 3091
+        private val activeRun = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 }

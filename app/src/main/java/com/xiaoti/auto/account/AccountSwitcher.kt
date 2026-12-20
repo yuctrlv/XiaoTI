@@ -124,10 +124,20 @@ object AccountSwitcher {
                             relayMissCount = 0
                             frameOnMainRelay = true
                             report = mainReport
-                        } else if (mainQqRelayActive && ++relayMissCount >= 2) {
+                        } else if (mainQqRelayActive) {
+                            // 接力期间主屏仍是 QQ 但处于切换动画过渡帧，等待下一帧，绝不中途掉回副屏冲掉 pickedFromList
+                            if (++relayMissCount < 3) {
+                                delay(STEP_POLL_MS)
+                                continue
+                            }
                             mainQqRelayActive = false
+                            relayMissCount = 0
                             RunLog.record(RunLog.Kind.ACT, text = "主屏已离开 QQ 授权页，切回副屏继续识别")
                         }
+                    } else if (mainQqRelayActive) {
+                        // 接力期间主屏截图偶发为空，短暂等待下一帧，不中途掉回副屏
+                        delay(STEP_POLL_MS)
+                        continue
                     }
                 } else if (mainQqRelayActive) {
                     mainQqRelayActive = false
@@ -369,11 +379,13 @@ object AccountSwitcher {
                         val cooldown = AccountSwitchPolicy.loginQqRetryCooldownMs(sameActionCount, transientNoticeSeen = false)
                         if (sameActionCount >= 2) window.observeLoading(true)
                         onStatus(if (sameActionCount == 1) "登录页：点击「QQ登录」…" else "登录页：重试点击「QQ登录」（第 $sameActionCount 次）…")
-                        tapHumanized(qqBtnPt, humanize)
-                        taps++
-                        val tapEndMs = android.os.SystemClock.elapsedRealtime()
-                        lastLoginQqTapAtMs = tapEndMs
-                        loginRetryAllowedAtMs = tapEndMs + cooldown
+                        val tapped = tapHumanized(qqBtnPt, humanize)
+                        if (tapped) {
+                            taps++
+                            val tapEndMs = android.os.SystemClock.elapsedRealtime()
+                            lastLoginQqTapAtMs = tapEndMs
+                            loginRetryAllowedAtMs = tapEndMs + cooldown
+                        }
                         delay(1200L)
                     } else {
                         delay(STEP_POLL_MS)
@@ -418,11 +430,13 @@ object AccountSwitcher {
                         }
                         onStatus(if (frameOnMainRelay) "主屏 QQ 接力：命中 QQ $maskedQq → 安全点选…" else "账号列表命中 QQ $maskedQq → 安全点选…")
                         RunLog.record(RunLog.Kind.ACT, text = "🎯 ${if (frameOnMainRelay) "主屏接力 " else ""}账号列表命中 QQ $maskedQq（安全区点击，避开右侧×）")
-                        tapHumanized(hit.tapPoint, humanize, onMainRelay = frameOnMainRelay)
-                        taps++
-                        // A different login can display the very same event poster again.
-                        if (!pickedFromList) events = com.xiaoti.auto.automation.EventPopup()
-                        pickedFromList = true
+                        val tapped = tapHumanized(hit.tapPoint, humanize, onMainRelay = frameOnMainRelay)
+                        if (tapped) {
+                            taps++
+                            // A different login can display the very same event poster again.
+                            if (!pickedFromList) events = com.xiaoti.auto.automation.EventPopup()
+                            pickedFromList = true
+                        }
                         delay(1200L)
                     } else {
                         // 当前屏幕未见目标 QQ，稍等重扫或提示未登录
@@ -497,7 +511,7 @@ object AccountSwitcher {
     private fun guardRetry(actionKey: String, lastKey: String, count: Int): Boolean =
         !(actionKey == lastKey && count >= MAX_SAME_ACTION_RETRY)
 
-    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel, onMainRelay: Boolean = false) {
+    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel, onMainRelay: Boolean = false): Boolean {
         val radius = when (level) {
             AppSettings.HumanizeLevel.OFF -> 0f
             AppSettings.HumanizeLevel.STANDARD -> 0.005f
@@ -514,7 +528,7 @@ object AccountSwitcher {
         } else {
             pt.nx to pt.ny
         }
-        if (onMainRelay) {
+        return if (onMainRelay) {
             VirtualScreenClient.tapMainScreen(hx, hy)
         } else {
             VirtualScreenClient.tap(hx, hy)

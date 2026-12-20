@@ -16,8 +16,8 @@ android {
         // minSdk 26：Shizuku 13.1.x 在 minSdk 26+ 下无需额外 core library desugaring 依赖
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.1.1"
+        versionCode = 10
+        versionName = "1.2.0-beta.1"
         // OpenCV 的 AAR 带全 ABI 的 .so，不裁的话 APK 会到 200MB；
         // 手机实际只有 arm64/armv7，留这两个就够，模拟器用 x86 镜像时再加回来。
         ndk {
