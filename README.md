@@ -5,7 +5,7 @@
 <h1 align="center">小替 · XiaoTi Auto</h1>
 <p align="center">在 Android 副屏里管理《三角洲行动》特勤处的领取、续造和计时。</p>
 <p align="center">
-  <a href="https://github.com/yuctrlv/XiaoTI/releases/download/v1.2.0-beta.1/XiaoTi-v1.2.0-beta.1.apk"><strong>⬇️ 直接下载测试版 APK（v1.2.0-beta.1）</strong></a> ·
+  <a href="https://github.com/yuctrlv/XiaoTI/releases/download/v1.2.0-beta.1/XiaoTi-v1.2.0-beta.1.apk"><strong>⬇️ 直接下载测试版 APK </strong></a> ·
   <a href="https://github.com/yuctrlv/XiaoTI/releases">全部版本</a>
 </p>
 <p align="center">
