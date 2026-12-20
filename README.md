@@ -75,6 +75,6 @@
 
 ## 致谢
 
-自动化流程参考 [MAA](https://github.com/MaaAssistantArknights/MaaAssistantArknights) 和 [MaaDeltaForce](https://github.com/MaaDeltaForce/MaaDeltaForce)，悬浮窗与虚拟副屏设计参考 [Mika](https://github.com/wangzan101/Mika)（Apache License 2.0）。感谢 [Shizuku](https://github.com/RikkaApps/Shizuku)、[OpenCV](https://opencv.org/)、[Google ML Kit](https://developers.google.com/ml-kit)、[Miuix](https://github.com/compose-miuix-ui/miuix) 和 moligod.com。
+自动化流程参考 [MAA](https://github.com/MaaAssistantArknights/MaaAssistantArknights) 和 [MaaDeltaForce](https://github.com/quensol/MaaDeltaForce)，悬浮窗与虚拟副屏设计参考 [Mika](https://github.com/wangzan101/Mika)（Apache License 2.0）。感谢 [Shizuku](https://github.com/RikkaApps/Shizuku)、[OpenCV](https://opencv.org/)、[Google ML Kit](https://developers.google.com/ml-kit)、[Miuix](https://github.com/compose-miuix-ui/miuix) 和 moligod.com。
 
 [MIT License](LICENSE)
