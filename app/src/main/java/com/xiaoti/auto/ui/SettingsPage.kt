@@ -251,6 +251,38 @@ private fun RootSettings(
                 HarvestScheduler.updateQuietHours(context)
             },
         )
+        LspDivider(indentStart = 16.dp)
+        val keepAlive = remember { com.xiaoti.auto.settings.DeviceKeepAliveGuide.currentGuide() }
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("后台保活与自启动引导", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.onSurface)
+                    Text("已识别：${keepAlive.brand.label}", fontSize = 12.sp, color = c.primary)
+                }
+                LspBadge(
+                    text = "一键前往",
+                    bg = c.primaryContainer,
+                    fg = c.onPrimaryContainer,
+                    onClick = {
+                        val hitVendor = com.xiaoti.auto.settings.DeviceKeepAliveGuide.openKeepAliveSettings(context)
+                        if (!hitVendor) {
+                            Toast.makeText(context, "已打开应用详情页，请设置自启动与电池不受限制", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+            }
+            keepAlive.steps.forEach { step ->
+                Text(step, fontSize = 12.sp, color = c.onSurfaceVariant)
+            }
+            Text(keepAlive.shizukuTip, fontSize = 11.sp, color = c.onSurfaceVariant.copy(alpha = 0.85f))
+        }
     }
     LspSectionHeader("任务与账号")
     val multiCfg by AccountStore.state.collectAsState()
@@ -275,6 +307,35 @@ private fun RootSettings(
             checked = settings.muteDuringRun,
             onCheckedChange = { onSettingsChange(settings.copy(muteDuringRun = it)) },
         )
+        LspDivider(indentStart = 16.dp)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val mode = settings.runDisplayMode
+            Text("运行画面模式", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.onSurface)
+            Text(mode.desc, fontSize = 12.sp, color = c.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppSettings.RunDisplayMode.entries.forEach { choice ->
+                    LspChip(
+                        text = choice.label,
+                        selected = choice == mode,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSettingsChange(settings.copy(runDisplayMode = choice)) },
+                    )
+                }
+            }
+        }
+        if (!settings.isMainDisplayMode) {
+            LspDivider(indentStart = 64.dp)
+            LspSwitchRow(
+                title = "主屏 QQ 授权接力",
+                summary = "副屏点 QQ 登录若被系统弹回主屏（如澎湃 HyperOS），自动在主屏完成选号授权后回到副屏继续",
+                icon = Icons.Filled.AccountCircle,
+                checked = settings.qqMainScreenRelay,
+                onCheckedChange = { onSettingsChange(settings.copy(qqMainScreenRelay = it)) },
+            )
+        }
         LspDivider(indentStart = 16.dp)
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),

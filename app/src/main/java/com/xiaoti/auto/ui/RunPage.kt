@@ -165,11 +165,12 @@ fun RunPage(
         }
     }
 
-    // 首页内联预览打开时开启高帧率帧泵，收起自动关闭
-    DisposableEffect(showPreview, ready) {
-        if (showPreview && ready) VirtualScreenClient.setPreviewActive(true)
+    // 首页内联预览打开时开启高帧率帧泵，收起自动关闭（主屏直跑模式无需副屏预览）
+    DisposableEffect(showPreview, ready, screen.isMainDisplay) {
+        val active = showPreview && ready && !screen.isMainDisplay
+        if (active) VirtualScreenClient.setPreviewActive(true)
         onDispose {
-            if (showPreview && ready) VirtualScreenClient.setPreviewActive(false)
+            if (active) VirtualScreenClient.setPreviewActive(false)
         }
     }
 
@@ -180,16 +181,16 @@ fun RunPage(
                 if (!VirtualScreenClient.bind()) return
                 delay(500)
             }
+            val mainMode = settings.isMainDisplayMode
             if (forceColdStart && p.packageName.isNotBlank()) {
                 withContext(Dispatchers.IO) { VirtualScreenClient.forceStopPackage(p.packageName) }
                 delay(350)
             }
-            if (!ready) {
-                val cfg = VirtualDisplayConfig.load(context)
+            if (!ready || screen.isMainDisplay != mainMode) {
                 withContext(Dispatchers.IO) {
-                    VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
+                    VirtualScreenClient.prepareForRun(context)
                 }
-                delay(900)
+                delay(if (mainMode) 350 else 900)
             }
             if (p.packageName.isNotBlank()) {
                 withContext(Dispatchers.IO) { VirtualScreenClient.launchPackage(p.packageName) }
@@ -206,7 +207,8 @@ fun RunPage(
             sessionActive = true
             if (settings.panel == AppSettings.Panel.OVERLAY || settings.panel == AppSettings.Panel.ALWAYS) {
                 if (OverlayPanel.canShow(context)) {
-                    OverlayPanel.show(context, startExpanded = settings.autoOpenPreview)
+                    // 主屏模式下默认收起为顶部小球，绝不遮挡游戏画面
+                    OverlayPanel.show(context, startExpanded = settings.autoOpenPreview && !mainMode)
                 } else {
                     Toast.makeText(context, "尚未授予悬浮窗权限，请在设置中开启", Toast.LENGTH_LONG).show()
                 }
@@ -231,9 +233,9 @@ fun RunPage(
 
     val display = auto.executionDisplay()
     val bannerTitle = display?.title ?: when {
-        busy -> "正在准备虚拟副屏…"
-        ready -> "副屏已就绪"
-        shizuku.hasShellPower -> "Shizuku 已就绪"
+        busy -> if (settings.isMainDisplayMode) "正在准备主屏模式…" else "正在准备虚拟副屏…"
+        ready -> if (screen.isMainDisplay) "主屏模式已就绪" else "副屏已就绪"
+        shizuku.hasShellPower -> if (settings.isMainDisplayMode) "Shizuku 已就绪 · 主屏直跑" else "Shizuku 已就绪"
         else -> "Shizuku 未连接"
     }
 
@@ -412,7 +414,7 @@ fun RunPage(
                                             val p = profile ?: return@launch
                                             if (!screen.connected && !VirtualScreenClient.bind()) return@launch
                                             if (!screen.connected) delay(500)
-                                            val onMain = if (p.packageName.isNotBlank()) {
+                                            val onMain = if (!settings.isMainDisplayMode && p.packageName.isNotBlank()) {
                                                 withContext(Dispatchers.IO) {
                                                     VirtualScreenClient.isPackageRunningOnMain(p.packageName)
                                                 }
@@ -436,8 +438,8 @@ fun RunPage(
                     Text(
                         text = when {
                             busy -> "正在准备…"
-                            auto.running -> "停止并关闭副屏"
-                            sessionOn -> "关闭副屏"
+                            auto.running -> if (screen.isMainDisplay) "停止任务并退出游戏" else "停止并关闭副屏"
+                            sessionOn -> if (screen.isMainDisplay) "结束主屏会话" else "关闭副屏"
                             accounts.missingTarget -> "请在多号轮换中勾选账号"
                             accounts.enabled && rotation.size > 1 -> "开始轮换（${rotation.size} 个账号）"
                             accounts.enabled && rotation.size == 1 -> "开始执行「${rotation.single().displayName}」"
@@ -451,7 +453,7 @@ fun RunPage(
                 }
             }
 
-            if (ready) {
+            if (ready && !screen.isMainDisplay) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -476,7 +478,7 @@ fun RunPage(
 
             // ── 按需展开的副屏实时预览 ──
             AnimatedVisibility(
-                visible = showPreview && ready,
+                visible = showPreview && ready && !screen.isMainDisplay,
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut(),
             ) {
@@ -599,10 +601,15 @@ fun RunPage(
                     } else {
                         st.selectedItem.trim()
                     }
+                    val sourceTag = when {
+                        st.autoProfit -> "网站优选"
+                        activeItem.isNotBlank() -> "用户自选"
+                        else -> "仅收菜"
+                    }
                     val badgeLabel = when {
-                        st.autoProfit && activeItem.isNotBlank() -> "自动最赚：$activeItem ›"
-                        st.autoProfit -> "自动最赚 ›"
-                        activeItem.isNotBlank() -> "续造：$activeItem ›"
+                        st.autoProfit && activeItem.isNotBlank() -> "优选：$activeItem ›"
+                        st.autoProfit -> "网站优选 ›"
+                        activeItem.isNotBlank() -> "自选：$activeItem ›"
                         else -> "仅收菜 ›"
                     }
                     Row(
@@ -630,26 +637,37 @@ fun RunPage(
                             val remainText = formatStationRemain(st.finishAtMs, nowMs)
                             if (remainText != null) {
                                 Text(
-                                    remainText.first,
+                                    "$sourceTag · ${remainText.first}",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = if (remainText.second) c.primary else c.onSurfaceVariant,
                                 )
                             } else {
                                 val topProfit = ranked.firstOrNull { it.name.equals(activeItem, ignoreCase = true) }
-                                if (topProfit != null && activeItem.isNotBlank()) {
-                                    Text(
-                                        "约 ${topProfit.profitPerHour}/时 · 耗时 ${topProfit.periodText}",
-                                        fontSize = 11.sp,
-                                        color = c.onSurfaceVariant,
-                                    )
+                                val subText = if (topProfit != null && activeItem.isNotBlank()) {
+                                    "$sourceTag · 约 ${topProfit.profitPerHour}/时 · 耗时 ${topProfit.periodText}"
+                                } else {
+                                    sourceTag
                                 }
+                                Text(
+                                    subText,
+                                    fontSize = 11.sp,
+                                    color = if (st.autoProfit) c.primary else c.onSurfaceVariant,
+                                )
                             }
                         }
                         LspBadge(
                             text = badgeLabel,
-                            bg = if (activeItem.isBlank()) c.surfaceVariant else c.primaryContainer,
-                            fg = if (activeItem.isBlank()) c.onSurfaceVariant else c.onPrimaryContainer,
+                            bg = when {
+                                st.autoProfit -> c.primaryContainer
+                                activeItem.isNotBlank() -> c.surfaceVariant
+                                else -> c.surfaceVariant
+                            },
+                            fg = when {
+                                st.autoProfit -> c.onPrimaryContainer
+                                activeItem.isNotBlank() -> c.onSurface
+                                else -> c.onSurfaceVariant
+                            },
                             onClick = if (!switchLocked) ({ editingStation = st }) else null,
                         )
                     }

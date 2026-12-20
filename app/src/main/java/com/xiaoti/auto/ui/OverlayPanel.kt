@@ -148,9 +148,14 @@ object OverlayPanel {
     @SuppressLint("ClickableViewAccessibility")
     fun show(context: Context, startExpanded: Boolean = false): Boolean {
         val appCtx = context.applicationContext
-        val autoOpen = AppSettings.load(appCtx).autoOpenPreview
+        val cfg = AppSettings.load(appCtx)
+        val isMainMode = VirtualScreenClient.state.value.isMainDisplay || cfg.isMainDisplayMode
+        val autoOpen = cfg.autoOpenPreview && !isMainMode
+        val effectiveStartExpanded = startExpanded && !isMainMode
         if (showing) {
-            if (startExpanded) {
+            if (isMainMode) {
+                expandedState.value = false
+            } else if (effectiveStartExpanded) {
                 expandedState.value = true
                 if (autoOpen) previewOpenState.value = true
             }
@@ -165,12 +170,20 @@ object OverlayPanel {
         val dm = appCtx.resources.displayMetrics
         val marginPx = dp(appCtx, 6)
         val ballPx = dp(appCtx, 62)
-        val initialY = if (savedY >= 0) {
+        val initialY = if (isMainMode) {
+            dp(appCtx, 6)
+        } else if (savedY >= 0) {
             savedY.coerceIn(dp(appCtx, 48), (dm.heightPixels - dp(appCtx, 120)).coerceAtLeast(100))
         } else {
             (dm.heightPixels * 0.22f).toInt()
         }
-        val initialX = if (dockRight) (dm.widthPixels - ballPx - marginPx).coerceAtLeast(0) else marginPx
+        val initialX = if (isMainMode) {
+            ((dm.widthPixels - ballPx) / 2).coerceAtLeast(marginPx)
+        } else if (dockRight) {
+            (dm.widthPixels - ballPx - marginPx).coerceAtLeast(0)
+        } else {
+            marginPx
+        }
 
         val layout = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -193,7 +206,7 @@ object OverlayPanel {
         }
 
         val hostOwners = OverlayOwners()
-        expandedState.value = startExpanded
+        expandedState.value = effectiveStartExpanded
         previewOpenState.value = autoOpen
         lastTouchAt.value = System.currentTimeMillis()
 
@@ -373,6 +386,7 @@ object OverlayPanel {
         val panelBg = c.surface.copy(alpha = 0.96f)
         val panelBorder = if (c.outline != Color.Transparent) c.outline else c.divider
         val ready = screen.connected && screen.displayId >= 0
+        val canPreview = ready && !screen.isMainDisplay
         val isLandscape = (liveFrame != null && liveFrame!!.width > liveFrame!!.height) || screen.isLandscapeNow
 
         var idleDimmed by remember { mutableStateOf(false) }
@@ -380,8 +394,8 @@ object OverlayPanel {
         var tapFeedback by remember { mutableStateOf<Offset?>(null) }
 
         // 展开且看副屏时自动通知底层开启 ~18 FPS 实时帧泵，收起自动降频零耗电
-        DisposableEffect(expanded, previewOpen, ready) {
-            val active = expanded && previewOpen && ready
+        DisposableEffect(expanded, previewOpen, canPreview) {
+            val active = expanded && previewOpen && canPreview
             if (active) VirtualScreenClient.setPreviewActive(true)
             onDispose {
                 if (active) VirtualScreenClient.setPreviewActive(false)
@@ -389,10 +403,17 @@ object OverlayPanel {
         }
 
         // 遇到需要人工处理（登录/验证码/卡住）时自动展开小窗和副屏预览，方便用户直接手动操作！
-        LaunchedEffect(auto.needsUser, ready) {
+        LaunchedEffect(auto.needsUser, ready, canPreview) {
             if (auto.needsUser && ready) {
                 if (!expanded) onToggleExpand(true)
-                previewOpenState.value = true
+                if (canPreview) previewOpenState.value = true
+            }
+        }
+
+        // 主屏直跑模式下，任务运行/恢复时自动收起为无文字悬浮球，防止 OCR 误读悬浮窗自身提示文字或遮挡活动弹窗关闭按钮
+        LaunchedEffect(auto.running, auto.paused, auto.needsUser, screen.isMainDisplay) {
+            if (screen.isMainDisplay && auto.running && !auto.paused && !auto.needsUser && expanded) {
+                onToggleExpand(false)
             }
         }
 
@@ -450,7 +471,7 @@ object OverlayPanel {
             }
         } else {
             val config = LocalConfiguration.current
-            val wide = previewOpen && ready && isLandscape
+            val wide = previewOpen && canPreview && isLandscape
             val cardWidth = minOf(if (wide) 332.dp else 268.dp, (config.screenWidthDp - 28).coerceAtLeast(1).dp)
             val maxPreviewHeight = (config.screenHeightDp - 228).coerceAtLeast(60).dp
             val cardShape = RoundedCornerShape(18.dp)
@@ -510,7 +531,11 @@ object OverlayPanel {
                                         ),
                                 )
                                 Text(
-                                    text = display?.summary ?: if (ready) "副屏已就绪" else "等待启动",
+                                    text = display?.summary ?: when {
+                                        ready && screen.isMainDisplay -> "主屏直跑已就绪"
+                                        ready -> "副屏已就绪"
+                                        else -> "等待启动"
+                                    },
                                     fontSize = 11.sp,
                                     color = if (auto.needsUser || auto.interrupted) c.error else c.onSurfaceVariant,
                                     maxLines = if (auto.needsUser || auto.paused || auto.interrupted) 4 else 2,
@@ -522,9 +547,9 @@ object OverlayPanel {
                         OverlayCircleBtn("✕", bg = c.surfaceVariant, fg = c.onSurfaceVariant) { onHide() }
                     }
 
-                    // ── 高帧率扶正交互式副屏画面（支持直接点按 + 滑动人工接管！） ──
+                    // ── 高帧率扶正交互式副屏画面（仅虚拟副屏模式展示，主屏模式不挡画面） ──
                     AnimatedVisibility(
-                        visible = previewOpen && ready,
+                        visible = previewOpen && canPreview,
                         enter = expandVertically(tween(200)) + fadeIn(tween(180)),
                         exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
                     ) {
@@ -607,7 +632,7 @@ object OverlayPanel {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OverlayControls.actions(
-                            ready, previewOpen, auto.running, auto.paused || auto.needsUser,
+                            canPreview, previewOpen, auto.running, auto.paused || auto.needsUser,
                             auto.taskId == AutomationRunner.SWITCH_ONLY,
                         ).forEach { action ->
                             val (bg, fg) = when (action) {

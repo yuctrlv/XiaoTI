@@ -168,8 +168,9 @@ object AutomationRunner {
                 stop()
             }
             try {
-                if (displayId > 0 && VirtualScreenClient.state.value.displayId == displayId) {
-                    if (pkg.isNotBlank() && !VirtualScreenClient.isPackageRunningOnMain(pkg))
+                if (displayId >= 0 && VirtualScreenClient.state.value.displayId == displayId) {
+                    val isMain = VirtualScreenClient.state.value.isMainDisplay
+                    if (pkg.isNotBlank() && (isMain || !VirtualScreenClient.isPackageRunningOnMain(pkg)))
                         VirtualScreenClient.destroyDisplayAndStop(pkg)
                     else VirtualScreenClient.destroyDisplay()
                 }
@@ -356,13 +357,15 @@ object AutomationRunner {
                 check(VirtualScreenClient.bind()) { "请先连接 Shizuku" }
                 val screen = withTimeoutOrNull(5000) { VirtualScreenClient.state.first { it.connected } }
                     ?: error("副屏服务连接超时")
-                check(!VirtualScreenClient.isPackageRunningOnMain(pkg)) { "请先退出主屏游戏，再点切换" }
-                if (screen.displayId < 0) {
-                    val cfg = VirtualDisplayConfig.load(ctx)
-                    check(VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi) > 0) { "副屏创建失败" }
-                    delay(900)
+                val mainMode = AppSettings.load(ctx).isMainDisplayMode
+                if (!mainMode) {
+                    check(!VirtualScreenClient.isPackageRunningOnMain(pkg)) { "请先退出主屏游戏，再点切换" }
                 }
-                check(VirtualScreenClient.state.value.displayId > 0) { "副屏未就绪" }
+                if (screen.displayId < 0 || screen.isMainDisplay != mainMode) {
+                    check(VirtualScreenClient.prepareForRun(ctx) >= 0) { if (mainMode) "主屏模式准备失败" else "副屏创建失败" }
+                    delay(if (mainMode) 300 else 900)
+                }
+                check(VirtualScreenClient.state.value.displayId >= 0) { if (mainMode) "主屏未就绪" else "副屏未就绪" }
                 check(VirtualScreenClient.launchPackage(pkg)) { "游戏启动失败" }
                 delay(700)
                 val result = loginWithRecovery(ctx, target, { !isActive }) { msg ->

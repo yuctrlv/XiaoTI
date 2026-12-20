@@ -71,6 +71,12 @@ interface IXiaotiService {
     /** 通过 appops 单独控制目标包名的播放音频与音频焦点权限（不影响主屏其他应用） */
     boolean setPackageAudioMuted(String packageName, boolean muted) = 21;
 
+    /** 切换到主屏直跑模式（直接操作 Display 0，不创建虚拟副屏），返回 0 */
+    int attachMainDisplay() = 22;
+
+    /** 在保持虚拟副屏存活的前提下，临时向主屏（Display 0）注入一次点击（用于 HyperOS 跨屏 QQ 授权接力） */
+    String tapMainScreenEx(float nx, float ny) = 23;
+
     // Shizuku 约定事务码
     oneway void destroy() = 16777114;
 }

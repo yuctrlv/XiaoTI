@@ -40,6 +40,14 @@ object AppSettings {
     const val KEY_AUTO_BUY_MATERIALS = "auto_buy_materials"
     const val KEY_DRY_RUN_MODE = "dry_run_mode"
     const val KEY_DFM_STATIONS = "dfm_stations_json"
+    const val KEY_RUN_DISPLAY_MODE = "run_display_mode"
+    const val KEY_QQ_MAIN_RELAY = "qq_main_screen_relay"
+
+    /** 运行画面模式：默认虚拟副屏不打扰主屏；主屏直跑作为副屏不兼容机型的通用兼容模式 */
+    enum class RunDisplayMode(val label: String, val desc: String) {
+        VIRTUAL("虚拟副屏", "在后台虚拟副屏运行，不打扰主屏正常使用（推荐）"),
+        MAIN("主屏直跑", "直接在手机主屏启动游戏并识别，完成后自动退出；适合虚拟副屏不兼容的机型"),
+    }
 
     /** 三角洲特勤处单个制造台配置（autoProfit=true 跟随利润第1名；否则按 selectedItem；为空表示只收菜不续造） */
     data class DfmStationConfig(
@@ -188,7 +196,13 @@ object AppSettings {
         val dryRunMode: Boolean = false,
         /** 特勤处 4 个制造台配置 */
         val dfmStations: List<DfmStationConfig> = defaultDfmStations(),
-    )
+        /** 运行画面模式（虚拟副屏 / 主屏直跑） */
+        val runDisplayMode: RunDisplayMode = RunDisplayMode.VIRTUAL,
+        /** 虚拟副屏模式下，若 QQ 授权页被系统（如澎湃 HyperOS）弹回主屏，临时在主屏接力完成授权 */
+        val qqMainScreenRelay: Boolean = true,
+    ) {
+        val isMainDisplayMode: Boolean get() = runDisplayMode == RunDisplayMode.MAIN
+    }
 
     private fun prefs(context: Context): SharedPreferences =
         PrefsCompat.open(context, PREFS, "settings")
@@ -231,6 +245,9 @@ object AppSettings {
             autoBuyMaterials = p.getBoolean(KEY_AUTO_BUY_MATERIALS, false),
             dryRunMode = p.getBoolean(KEY_DRY_RUN_MODE, false),
             dfmStations = parseStations(p.getString(KEY_DFM_STATIONS, null)),
+            runDisplayMode = runCatching { RunDisplayMode.valueOf(p.getString(KEY_RUN_DISPLAY_MODE, RunDisplayMode.VIRTUAL.name)!!) }
+                .getOrDefault(RunDisplayMode.VIRTUAL),
+            qqMainScreenRelay = p.getBoolean(KEY_QQ_MAIN_RELAY, true),
         )
     }
 
@@ -363,6 +380,8 @@ object AppSettings {
                 .putBoolean(KEY_AUTO_BUY_MATERIALS, s.autoBuyMaterials)
                 .putBoolean(KEY_DRY_RUN_MODE, s.dryRunMode)
                 .putString(KEY_DFM_STATIONS, encodeStations(s.dfmStations))
+                .putString(KEY_RUN_DISPLAY_MODE, s.runDisplayMode.name)
+                .putBoolean(KEY_QQ_MAIN_RELAY, s.qqMainScreenRelay)
         }
     }
 }

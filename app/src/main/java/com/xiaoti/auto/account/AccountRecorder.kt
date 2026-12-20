@@ -106,12 +106,12 @@ object AccountRecorder {
 
                 // 2. 若虚拟屏未创建则自动创建并拉起游戏
                 val pkg = RunTargetStore.load(appCtx).ifBlank { DEFAULT_GAME_PKG }
-                if (VirtualScreenClient.state.value.displayId < 0) {
-                    updateStatus(running = true, msg = "正在创建虚拟副屏并启动游戏…")
-                    val vdCfg = VirtualDisplayConfig.load(appCtx)
-                    val id = VirtualScreenClient.createDisplay(vdCfg.width, vdCfg.height, vdCfg.densityDpi)
+                val mainMode = com.xiaoti.auto.settings.AppSettings.load(appCtx).isMainDisplayMode
+                if (VirtualScreenClient.state.value.displayId < 0 || VirtualScreenClient.state.value.isMainDisplay != mainMode) {
+                    updateStatus(running = true, msg = if (mainMode) "正在准备主屏模式并启动游戏…" else "正在创建虚拟副屏并启动游戏…")
+                    val id = VirtualScreenClient.prepareForRun(appCtx)
                     if (id < 0) {
-                        updateStatus(running = false, msg = "创建虚拟副屏失败，请检查 Shizuku 状态")
+                        updateStatus(running = false, msg = if (mainMode) "主屏模式启动失败，请检查 Shizuku 状态" else "创建虚拟副屏失败，请检查 Shizuku 状态")
                         return@launch
                     }
                     delay(400)
@@ -139,6 +139,11 @@ object AccountRecorder {
                 var lastActionKey = ""
                 var sameCount = 0
                 var emptyPickerFrames = 0
+                val qqRelayEnabled = AppSettings.load(appCtx).qqMainScreenRelay
+                var lastLoginQqTapAtMs = -1L
+                var mainQqRelayActive = false
+                var relayMissCount = 0
+                val keyguardMgr = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
 
                 while (isActive) {
                     if (System.currentTimeMillis() - startMs > MAX_DURATION_MS) {
@@ -147,16 +152,56 @@ object AccountRecorder {
                         return@launch
                     }
 
-                    val bmp = acquireFrameBitmap()
-                    if (bmp == null) {
-                        delay(POLL_MS)
-                        continue
+                    val nowLoopMs = android.os.SystemClock.elapsedRealtime()
+                    val sinceQqTapMs = if (lastLoginQqTapAtMs > 0L) nowLoopMs - lastLoginQqTapAtMs else -1L
+                    val isMainModeNow = VirtualScreenClient.state.value.isMainDisplay
+                    var frameOnMainRelay = false
+                    var report: AccountSwitchVision.FrameReport? = null
+
+                    if (qqRelayEnabled && !isMainModeNow && (mainQqRelayActive || sinceQqTapMs in 0L..15_000L)) {
+                        val fgPkg = VirtualScreenClient.getForegroundPackage()
+                        val locked = keyguardMgr?.isKeyguardLocked == true
+                        if (AccountSwitchPolicy.shouldProbeMainScreenForQqRelay(
+                                isMainDisplayMode = false,
+                                relayActive = mainQqRelayActive,
+                                elapsedSinceQqTapMs = sinceQqTapMs,
+                                mainForegroundPkg = fgPkg,
+                                keyguardLocked = locked,
+                            )
+                        ) {
+                            val mainBmp = acquireMainRelayBitmap()
+                            if (mainBmp != null) {
+                                val mainReport = try {
+                                    AccountSwitchVision.inspectFrame(mainBmp, readCnUidIfLoggedIn = false, events = null)
+                                } finally {
+                                    if (!mainBmp.isRecycled) mainBmp.recycle()
+                                }
+                                if (AccountSwitchPolicy.isQqAuthScreen(mainReport.detection.screen)) {
+                                    mainQqRelayActive = true
+                                    relayMissCount = 0
+                                    frameOnMainRelay = true
+                                    report = mainReport
+                                } else if (mainQqRelayActive && ++relayMissCount >= 2) {
+                                    mainQqRelayActive = false
+                                }
+                            }
+                        } else if (mainQqRelayActive) {
+                            mainQqRelayActive = false
+                            relayMissCount = 0
+                        }
                     }
 
-                    val report = try {
-                        AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
-                    } finally {
-                        if (!bmp.isRecycled) bmp.recycle()
+                    if (report == null) {
+                        val bmp = acquireFrameBitmap()
+                        if (bmp == null) {
+                            delay(POLL_MS)
+                            continue
+                        }
+                        report = try {
+                            AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
                     }
 
                     val det = report.detection
@@ -202,8 +247,8 @@ object AccountRecorder {
                                 if (lastActionKey == "qq_switch") sameCount++ else {
                                     lastActionKey = "qq_switch"; sameCount = 1
                                 }
-                                updateStatus(running = true, msg = "QQ 授权页 → 自动点击「切换账号」…")
-                                tapHumanized(pt, humanize)
+                                updateStatus(running = true, msg = if (frameOnMainRelay) "主屏 QQ 接力 → 自动点击「切换账号」…" else "QQ 授权页 → 自动点击「切换账号」…")
+                                tapHumanized(pt, humanize, onMainRelay = frameOnMainRelay)
                                 delay(AFTER_TAP_MS)
                             } else {
                                 delay(POLL_MS)
@@ -235,6 +280,7 @@ object AccountRecorder {
                                 }
                                 updateStatus(running = true, msg = "登录页 → 自动点击「QQ登录」…")
                                 tapHumanized(qqPt, humanize)
+                                lastLoginQqTapAtMs = android.os.SystemClock.elapsedRealtime()
                                 delay(1800)
                             } else {
                                 delay(POLL_MS)
@@ -337,7 +383,7 @@ object AccountRecorder {
     private fun guardAndCount(key: String, lastKey: String, count: Int): Boolean =
         !(key == lastKey && count >= MAX_SAME_RETRY)
 
-    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel) {
+    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel, onMainRelay: Boolean = false) {
         val radius = when (level) {
             AppSettings.HumanizeLevel.OFF -> 0f
             AppSettings.HumanizeLevel.STANDARD -> 0.005f
@@ -354,7 +400,17 @@ object AccountRecorder {
         } else {
             pt.nx to pt.ny
         }
-        VirtualScreenClient.tap(hx, hy)
+        if (onMainRelay) {
+            VirtualScreenClient.tapMainScreen(hx, hy)
+        } else {
+            VirtualScreenClient.tap(hx, hy)
+        }
+    }
+
+    private fun acquireMainRelayBitmap(): Bitmap? {
+        val jpeg = VirtualScreenClient.grabMainScreenJpeg(quality = 88, scale = 1.0f) ?: return null
+        if (jpeg.isEmpty()) return null
+        return runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
     }
 
     private fun acquireFrameBitmap(): Bitmap? {

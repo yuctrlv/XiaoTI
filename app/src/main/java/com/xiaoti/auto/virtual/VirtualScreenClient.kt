@@ -46,7 +46,7 @@ object VirtualScreenClient {
 
     private const val TAG = "XiaoTi-Client"
     private const val SERVICE_TAG = "xiaoti-virtual-display"
-    private const val SERVICE_VERSION = 17
+    private const val SERVICE_VERSION = 19
 
     private const val PREVIEW_INTERVAL_MS = 55L // ~18 FPS 丝滑预览
     private const val IDLE_INTERVAL_MS = 280L   // 预览关闭时低功耗更新原始帧
@@ -62,6 +62,8 @@ object VirtualScreenClient {
         val tapCount: Int = 0,
         /** 当前逻辑画面是否横屏（自动根据 rotation 刷新，方便悬浮窗切横屏宽卡） */
         val isLandscapeNow: Boolean = false,
+        /** 是否处于主屏直跑模式（Display 0，未创建虚拟副屏） */
+        val isMainDisplay: Boolean = false,
     )
 
     private val _state = MutableStateFlow(State())
@@ -137,7 +139,7 @@ object VirtualScreenClient {
             Log.w(TAG, "UserService 已断开 name=$name")
             service = null
             closeLocalReader()
-            _state.value = _state.value.copy(connected = false, displayId = -1, detail = "UserService 已断开")
+            _state.value = _state.value.copy(connected = false, displayId = -1, isMainDisplay = false, detail = "UserService 已断开")
         }
     }
 
@@ -187,6 +189,36 @@ object VirtualScreenClient {
         return s
     }
 
+    /** 按用户设置准备执行屏幕：主屏直跑直接挂载 Display 0，否则创建虚拟副屏 */
+    fun prepareForRun(context: Context): Int {
+        val settings = com.xiaoti.auto.settings.AppSettings.load(context)
+        if (settings.isMainDisplayMode) return attachMainDisplay()
+        val cfg = VirtualDisplayConfig.load(context)
+        return createDisplay(cfg.width, cfg.height, cfg.densityDpi)
+    }
+
+    /** 挂载主屏直跑模式（Display 0），用于虚拟副屏不兼容的机型 */
+    fun attachMainDisplay(): Int {
+        val s = requireService() ?: return -1
+        closeLocalReader()
+        return runCatching {
+            val id = s.attachMainDisplay()
+            val info = runCatching { s.getDisplayInfo() }.getOrDefault("主屏直跑")
+            _state.value = _state.value.copy(
+                displayId = id,
+                displayInfo = info,
+                isLandscapeNow = false,
+                isMainDisplay = id == 0,
+                detail = if (id >= 0) "主屏模式已就绪" else "主屏模式启动失败",
+            )
+            Log.i(TAG, "attachMainDisplay 完成 id=$id info=$info")
+            id
+        }.onFailure {
+            Log.e(TAG, "attachMainDisplay 异常", it)
+            _state.value = _state.value.copy(isMainDisplay = false, detail = "主屏模式启动异常：${it.message}")
+        }.getOrDefault(-1)
+    }
+
     /** 建虚拟屏：优先走本进程 Surface 高帧率直连，不支持时自动降级到远端 Reader */
     fun createDisplay(width: Int, height: Int, densityDpi: Int): Int {
         val s = requireService() ?: return -1
@@ -231,6 +263,7 @@ object VirtualScreenClient {
                 displayId = id,
                 displayInfo = info,
                 isLandscapeNow = land,
+                isMainDisplay = false,
                 detail = if (id >= 0) "虚拟屏已创建" else "虚拟屏创建失败",
             )
             Log.i(TAG, "createDisplay 完成 id=$id direct=$directOk info=$info")
@@ -251,12 +284,14 @@ object VirtualScreenClient {
             displayId = -1,
             displayInfo = "未创建",
             isLandscapeNow = false,
+            isMainDisplay = false,
             detail = "虚拟屏已销毁",
         )
     }
 
     /** 销毁副屏并彻底关闭副屏上的目标应用（removeTask + am force-stop），防止弹回前台或后台残留 */
     fun destroyDisplayAndStop(packageName: String) {
+        val wasMain = _state.value.isMainDisplay
         closeLocalReader()
         val s = service ?: return
         runCatching { s.destroyVirtualDisplayAndStop(packageName) }
@@ -268,7 +303,8 @@ object VirtualScreenClient {
             displayId = -1,
             displayInfo = "未创建",
             isLandscapeNow = false,
-            detail = "副屏与应用已彻底关闭",
+            isMainDisplay = false,
+            detail = if (wasMain) "主屏任务与游戏已关闭" else "副屏与应用已彻底关闭",
         )
     }
 
@@ -380,17 +416,30 @@ object VirtualScreenClient {
     fun grabLatestBitmap(): Bitmap? = grabNumberedFrame()?.second
 
     fun grabNumberedFrame(): Pair<Long, Bitmap>? {
-        if (!usingLocalSurface) return null
-        // 尽量顺手拉一下最新帧，确保画面不滞后
-        drainLatestFrame()
-        return synchronized(readerLock) {
-            val bmp = fullFrame
-            if (!hasLocalFrame || bmp == null || bmp.isRecycled) {
-                null
-            } else {
-                frameSequence to renderUpright(bmp, bufferWidth, bufferHeight, fullFrameRot, maxShortSide = 0)
+        if (usingLocalSurface) {
+            // 尽量顺手拉一下最新帧，确保画面不滞后
+            drainLatestFrame()
+            return synchronized(readerLock) {
+                val bmp = fullFrame
+                if (!hasLocalFrame || bmp == null || bmp.isRecycled) {
+                    null
+                } else {
+                    frameSequence to renderUpright(bmp, bufferWidth, bufferHeight, fullFrameRot, maxShortSide = 0)
+                }
             }
         }
+        if (_state.value.isMainDisplay) {
+            val jpeg = grabMainScreenJpeg(quality = 88, scale = 1.0f) ?: return null
+            val bmp = runCatching { android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
+                ?: return null
+            val seq = synchronized(readerLock) { ++frameSequence }
+            val land = bmp.width > bmp.height
+            if (_state.value.isLandscapeNow != land) {
+                _state.value = _state.value.copy(isLandscapeNow = land)
+            }
+            return seq to bmp
+        }
+        return null
     }
 
     private fun queryRotation(displayId: Int): Int {
@@ -556,18 +605,26 @@ object VirtualScreenClient {
 
     fun tap(nx: Float, ny: Float): Boolean = tapEx(nx, ny).startsWith("OK")
 
+    /** 保持虚拟副屏不动，临时向主屏（Display 0）注入一次点击（用于 HyperOS 跨屏 QQ 授权接力） */
+    fun tapMainScreen(nx: Float, ny: Float): Boolean {
+        val s = requireService() ?: return false
+        val res = runCatching { s.tapMainScreenEx(nx, ny) }.getOrDefault("FAIL")
+        return res.startsWith("OK")
+    }
+
     fun tapEx(nx: Float, ny: Float): String {
         val pct = "${"%.1f".format(nx * 100)}%, ${"%.1f".format(ny * 100)}%"
         val s = requireService() ?: return "FAIL: 还没连上 UserService"
         val displayId = _state.value.displayId
-        if (displayId < 0) return "FAIL: 还没建副屏"
+        if (displayId < 0) return "FAIL: 还没准备运行画面"
 
         val result = runCatching { s.tapEx(displayId, nx, ny) }
             .getOrElse { "FAIL: 调用服务端异常：${it.message}" }
         val ok = result.startsWith("OK")
+        val targetLabel = if (_state.value.isMainDisplay) "主屏" else "副屏"
 
         _state.value = _state.value.copy(
-            lastTapResult = if (ok) "✅ 已点副屏 $pct（display $displayId）" else "❌ 点击失败 $pct → $result",
+            lastTapResult = if (ok) "✅ 已点$targetLabel $pct（display $displayId）" else "❌ 点击失败 $pct → $result",
             tapCount = if (ok) _state.value.tapCount + 1 else _state.value.tapCount,
         )
         return result

@@ -49,8 +49,13 @@ object HarvestScheduler {
 
     private const val TAG = "XiaoTi-Schedule"
     const val ACTION_HARVEST_ALARM = "com.xiaoti.auto.ACTION_HARVEST_ALARM"
+    const val ACTION_HARVEST_RETRY = "com.xiaoti.auto.ACTION_HARVEST_RETRY"
     private const val REQ_CODE = 202612
+    private const val RETRY_REQ_CODE = 202613
+    private const val MAX_AUTO_RETRIES = 3
     internal const val ALARM_EARLY_TOLERANCE_MS = 30_000L
+
+    private var unlockReceiver: BroadcastReceiver? = null
 
     fun enable(context: Context) {
         rescheduleFromStoredTimers(context, enabling = true)
@@ -139,8 +144,11 @@ object HarvestScheduler {
             .putLong("next_trigger_ms", triggerMs)
             .putLong("original_ms", originalMs)
             .putBoolean("overdue_pending", false)
+            .putInt("retry_count", 0)
             .putString("last_source", source)
             .apply()
+        cancelDelayedRetry(context)
+        unregisterUnlockCatchUpListener(context)
         AppSettings.saveSchedule(context, triggerMs)
         RunLog.record(RunLog.Kind.SYS, text = "已预约下次定时收菜（$source）：${formatTriggerTime(triggerMs)}")
         return triggerMs
@@ -186,14 +194,113 @@ object HarvestScheduler {
     private fun clearAlarm(context: Context, enabled: Boolean) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         am?.cancel(alarmPendingIntent(context))
+        cancelDelayedRetry(context)
+        unregisterUnlockCatchUpListener(context)
         runtimePrefs(context).edit().remove("original_ms").remove("last_source")
-            .putLong("next_trigger_ms", 0L).putBoolean("overdue_pending", false).apply()
+            .putLong("next_trigger_ms", 0L).putBoolean("overdue_pending", false).putInt("retry_count", 0).apply()
         AppSettings.saveSchedule(context, 0L, enabled)
         RunLog.record(RunLog.Kind.SYS, text = if (enabled) "等待新的制造倒计时" else "已关闭自动续造")
     }
 
+    @Synchronized
     fun setOverduePending(context: Context, pending: Boolean) {
         runtimePrefs(context).edit().putBoolean("overdue_pending", pending).apply()
+        if (pending) {
+            registerUnlockCatchUpListener(context)
+        } else {
+            unregisterUnlockCatchUpListener(context)
+            cancelDelayedRetry(context)
+        }
+    }
+
+    /** 注册动态解锁桌面广播（ACTION_USER_PRESENT），进程存活时一解锁桌面立即自动补跑，无需手动打开 App */
+    @Synchronized
+    fun registerUnlockCatchUpListener(context: Context) {
+        if (unlockReceiver != null) return
+        val appCtx = context.applicationContext
+        val rx = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_USER_PRESENT) return
+                unregisterUnlockCatchUpListener(ctx)
+                if (!isOverdueNeedCatchUp(ctx)) return
+                RunLog.record(RunLog.Kind.SYS, text = "🔓 检测到解锁桌面，自动拉起挂起的定时收菜补跑…")
+                startHarvestService(ctx, "解锁桌面自动补跑")
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(rx, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                appCtx.registerReceiver(rx, filter)
+            }
+            unlockReceiver = rx
+            Log.i(TAG, "已注册解锁桌面自动补跑监听（ACTION_USER_PRESENT）")
+        }.onFailure {
+            Log.w(TAG, "注册解锁监听失败：${it.message}")
+        }
+    }
+
+    @Synchronized
+    fun unregisterUnlockCatchUpListener(context: Context) {
+        val rx = unlockReceiver ?: return
+        unlockReceiver = null
+        runCatching { context.applicationContext.unregisterReceiver(rx) }
+    }
+
+    /** 锁屏挂起或 Shizuku 冷启动未就绪时预约延迟自动重试（最多 3 次，防进程被杀后漏跑） */
+    @Synchronized
+    fun scheduleDelayedRetry(context: Context, delayMinutes: Int, reason: String): Boolean {
+        val rp = runtimePrefs(context)
+        val count = rp.getInt("retry_count", 0)
+        if (count >= MAX_AUTO_RETRIES) return false
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        val triggerMs = System.currentTimeMillis() + delayMinutes.coerceIn(1, 30) * 60_000L
+        val pi = retryPendingIntent(context)
+        val showIntent = PendingIntent.getActivity(
+            context,
+            RETRY_REQ_CODE + 1,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        runCatching {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()) {
+                am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerMs, showIntent), pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+            }
+        }.onFailure {
+            runCatching { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi) }
+        }
+        rp.edit().putInt("retry_count", count + 1).apply()
+        RunLog.record(RunLog.Kind.SYS, text = "🔁 $reason：已预约 ${delayMinutes} 分钟后自动重试（第 ${count + 1}/$MAX_AUTO_RETRIES 次）")
+        return true
+    }
+
+    @Synchronized
+    fun cancelDelayedRetry(context: Context) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        am?.cancel(retryPendingIntent(context))
+    }
+
+    fun startHarvestService(context: Context, triggerLabel: String): Boolean {
+        val svc = Intent(context, HarvestForegroundService::class.java)
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(svc)
+            } else {
+                context.startService(svc)
+            }
+            true
+        }.onFailure { e ->
+            Log.e(TAG, "$triggerLabel 拉起定时收菜前台服务失败", e)
+            setOverduePending(context, true)
+            RunLog.record(RunLog.Kind.SYS, text = "⏰ $triggerLabel 拉起后台服务被系统拦截（${e.javaClass.simpleName}），已挂起等待解锁/打开 App 补跑")
+            AlertNotifier.notify(context, "sched_blocked", "定时收菜被系统拦截", "请点进小替立即补跑，并检查系统自启动/电池白名单")
+        }.getOrDefault(false)
     }
 
     fun isOverdueNeedCatchUp(context: Context): Boolean {
@@ -233,6 +340,14 @@ object HarvestScheduler {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         return PendingIntent.getBroadcast(context, REQ_CODE, intent, flags)
     }
+
+    private fun retryPendingIntent(context: Context): PendingIntent {
+        val intent = Intent(context, HarvestAlarmReceiver::class.java).apply {
+            action = ACTION_HARVEST_RETRY
+        }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getBroadcast(context, RETRY_REQ_CODE, intent, flags)
+    }
 }
 
 class HarvestAlarmReceiver : BroadcastReceiver() {
@@ -247,7 +362,7 @@ class HarvestAlarmReceiver : BroadcastReceiver() {
             return
         }
 
-        if (action != HarvestScheduler.ACTION_HARVEST_ALARM) return
+        if (action != HarvestScheduler.ACTION_HARVEST_ALARM && action != HarvestScheduler.ACTION_HARVEST_RETRY) return
         if (!settings.scheduleEnabled ||
             settings.scheduleNextTriggerMs !in 1L..(System.currentTimeMillis() + HarvestScheduler.ALARM_EARLY_TOLERANCE_MS)
         ) {
@@ -255,20 +370,9 @@ class HarvestAlarmReceiver : BroadcastReceiver() {
             return
         }
 
-        RunLog.record(RunLog.Kind.SYS, text = "⏰ 系统闹钟到点唤醒，正在拉起后台定时收菜服务…")
-        val svc = Intent(context, HarvestForegroundService::class.java)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(svc)
-            } else {
-                context.startService(svc)
-            }
-        }.onFailure { e ->
-            Log.e("XiaoTi-Schedule", "拉起定时收菜前台服务失败", e)
-            HarvestScheduler.setOverduePending(context, true)
-            RunLog.record(RunLog.Kind.SYS, text = "⏰ 定时闹钟拉起后台服务被系统拦截（${e.javaClass.simpleName}），已挂起等待解锁/打开 App 补跑")
-            AlertNotifier.notify(context, "sched_blocked", "定时收菜被系统拦截", "请点进小替立即补跑，并检查系统自启动/电池白名单")
-        }
+        val label = if (action == HarvestScheduler.ACTION_HARVEST_RETRY) "定时延迟重试" else "系统闹钟到点唤醒"
+        RunLog.record(RunLog.Kind.SYS, text = "⏰ $label，正在拉起后台定时收菜服务…")
+        HarvestScheduler.startHarvestService(context, label)
     }
 }
 
@@ -285,7 +389,23 @@ class HarvestForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIF_ID, buildNotification("正在准备定时收菜…"))
+        val notif = buildNotification("正在准备定时收菜…")
+        val startedFg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        }.onFailure { e ->
+            Log.e("XiaoTi-Schedule", "startForeground 异常（系统限制）", e)
+            HarvestScheduler.setOverduePending(applicationContext, true)
+            RunLog.record(RunLog.Kind.SYS, text = "⏰ 前台服务启动受限（${e.javaClass.simpleName}），已挂起等待解锁补跑")
+        }.getOrDefault(false)
+        if (!startedFg) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "XiaoTi:HarvestLock")
         runCatching { wakeLock?.acquire(16 * 60_000L) }
@@ -320,12 +440,18 @@ class HarvestForegroundService : Service() {
             return
         }
 
-        // 1. 锁屏防呆：锁屏状态下部分机型禁止后台拉起副屏，挂起等待解锁桌面后自动补跑
+        // 1. 锁屏防呆：锁屏状态下部分机型（以及主屏直跑模式）无法操作界面，挂起并注册解锁监听 + 延迟重试
         val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         if (km?.isKeyguardLocked == true) {
             HarvestScheduler.setOverduePending(ctx, true)
-            RunLog.record(RunLog.Kind.SYS, text = "⏰ 到点时处于锁屏状态，已挂起等待解锁桌面后自动补跑")
-            AlertNotifier.notify(ctx, "sched_locked", "定时收菜等待解锁补跑", "到点时手机处于锁屏状态，解锁进入桌面后将自动补跑")
+            HarvestScheduler.scheduleDelayedRetry(ctx, delayMinutes = 10, reason = "到点锁屏挂起")
+            val lockNote = if (settings.isMainDisplayMode) {
+                "主屏直跑模式下锁屏无法操作，解锁进入桌面后将自动补跑"
+            } else {
+                "到点时手机处于锁屏状态，解锁进入桌面后将自动补跑"
+            }
+            RunLog.record(RunLog.Kind.SYS, text = "⏰ $lockNote")
+            AlertNotifier.notify(ctx, "sched_locked", "定时收菜等待解锁补跑", lockNote)
             return
         }
 
@@ -353,15 +479,25 @@ class HarvestForegroundService : Service() {
             return
         }
 
-        // 3. 初始化 Shizuku 并连接副屏
+        // 3. 初始化 Shizuku 并轮询等待 Binder 就绪（后台冷启动最多等 5 秒，避免 600ms 过早放弃）
         ShizukuGate.init()
-        ShizukuGate.refresh()
         VirtualScreenClient.init(ctx)
-        delay(600)
-        if (!VirtualScreenClient.bind()) {
+        var bindStarted = false
+        var binderWaitMs = 0L
+        while (binderWaitMs < 5_000L) {
+            ShizukuGate.refresh()
+            if (VirtualScreenClient.bind()) {
+                bindStarted = true
+                break
+            }
+            delay(250)
+            binderWaitMs += 250
+        }
+        if (!bindStarted) {
             HarvestScheduler.setOverduePending(ctx, true)
-            RunLog.record(RunLog.Kind.SYS, text = "定时收菜受限：Shizuku 服务未就绪，已挂起等待解锁补跑")
-            AlertNotifier.notify(ctx, "sched_shizuku", "定时收菜未启动", "Shizuku 尚未就绪，解锁后可自动补跑")
+            HarvestScheduler.scheduleDelayedRetry(ctx, delayMinutes = 3, reason = "Shizuku 未就绪")
+            RunLog.record(RunLog.Kind.SYS, text = "定时收菜受限：Shizuku 服务 5 秒内未就绪，已挂起等待自动重试或解锁补跑")
+            AlertNotifier.notify(ctx, "sched_shizuku", "定时收菜未启动", "Shizuku 尚未就绪（若无线调试休眠断网请检查），稍后将自动重试")
             return
         }
         // 轮询等待 UserService 真正连接就绪（最多 5 秒），防止冷启动连接较慢导致建屏落空
@@ -372,8 +508,9 @@ class HarvestForegroundService : Service() {
         }
         if (!VirtualScreenClient.state.value.connected) {
             HarvestScheduler.setOverduePending(ctx, true)
-            RunLog.record(RunLog.Kind.SYS, text = "定时收菜受限：UserService 5 秒内未连上，已挂起等待解锁补跑")
-            AlertNotifier.notify(ctx, "sched_shizuku", "定时收菜未启动", "副屏服务连接超时，解锁后可自动补跑")
+            HarvestScheduler.scheduleDelayedRetry(ctx, delayMinutes = 3, reason = "UserService 连接超时")
+            RunLog.record(RunLog.Kind.SYS, text = "定时收菜受限：UserService 5 秒内未连上，已挂起等待自动重试或解锁补跑")
+            AlertNotifier.notify(ctx, "sched_shizuku", "定时收菜未启动", "后台服务连接超时，稍后将自动重试或解锁后补跑")
             return
         }
 
@@ -388,16 +525,19 @@ class HarvestForegroundService : Service() {
             selectedAccountId = AccountStore.selectedHomeAccountId(ctx),
             respectWakePolicy = true,
             prepareDisplay = {
-                val cfg = VirtualDisplayConfig.load(ctx)
-                if (!VirtualScreenClient.state.value.let { it.connected && it.displayId > 0 }) {
-                    check(VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi) > 0) { "定时创建副屏失败" }
-                    delay(1000)
+                val mainMode = AppSettings.load(ctx).isMainDisplayMode
+                val st = VirtualScreenClient.state.value
+                if (!(st.connected && st.displayId >= 0 && st.isMainDisplay == mainMode)) {
+                    check(VirtualScreenClient.prepareForRun(ctx) >= 0) {
+                        if (mainMode) "定时准备主屏模式失败" else "定时创建副屏失败"
+                    }
+                    delay(if (mainMode) 350 else 1000)
                 }
-                check(VirtualScreenClient.state.value.displayId > 0 && VirtualScreenClient.launchPackage(profile.packageName)) {
+                check(VirtualScreenClient.state.value.displayId >= 0 && VirtualScreenClient.launchPackage(profile.packageName)) {
                     "定时启动游戏失败"
                 }
                 delay(1200)
-                RunLog.record(RunLog.Kind.SYS, text = "已在副屏启动「${profile.title}」")
+                RunLog.record(RunLog.Kind.SYS, text = "已在${if (mainMode) "主屏" else "副屏"}启动「${profile.title}」")
             },
         ) ?: return
 

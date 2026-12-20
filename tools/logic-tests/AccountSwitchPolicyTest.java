@@ -452,6 +452,23 @@ public class AccountSwitchPolicyTest {
                 && P.loginQqRetryCooldownMs(3, false) == 8_000L
                 && P.loginQqRetryCooldownMs(5, false) == 8_000L);
 
+        // ── 14. 虚拟副屏跨屏 QQ 授权接力门禁（HyperOS 兼容 + 绝不误点普通 QQ 聊天）──
+        check("isQqAuthScreen matches only the 3 QQ OAuth screens",
+            P.isQqAuthScreen(AccountScreen.QQ_AUTH_CONFIRM)
+                && P.isQqAuthScreen(AccountScreen.QQ_ACCOUNT_PICKER)
+                && P.isQqAuthScreen(AccountScreen.QQ_SECONDARY_AUTH)
+                && !P.isQqAuthScreen(AccountScreen.LOGIN_PAGE)
+                && !P.isQqAuthScreen(AccountScreen.GAME_LOBBY)
+                && !P.isQqAuthScreen(AccountScreen.UNKNOWN));
+        check("shouldProbeMainScreenForQqRelay triggers only on virtual display + unlocked + QQ foreground in window",
+            P.shouldProbeMainScreenForQqRelay(false, false, 3_000L, "com.tencent.mobileqq", false)
+                && P.shouldProbeMainScreenForQqRelay(false, true, 40_000L, "com.tencent.mobileqq", false));
+        check("shouldProbeMainScreenForQqRelay blocks main-display mode, lockscreen, other apps, and stale window",
+            !P.shouldProbeMainScreenForQqRelay(true, false, 2_000L, "com.tencent.mobileqq", false)
+                && !P.shouldProbeMainScreenForQqRelay(false, false, 2_000L, "com.tencent.mobileqq", true)
+                && !P.shouldProbeMainScreenForQqRelay(false, false, 2_000L, "com.tencent.tmgp.dfm", false)
+                && !P.shouldProbeMainScreenForQqRelay(false, false, 20_000L, "com.tencent.mobileqq", false));
+
         System.out.println("\nALL " + passed + " ACCOUNT SWITCH POLICY TESTS PASSED.");
     }
 }

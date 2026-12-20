@@ -45,7 +45,9 @@ object AccountSwitcher {
     ): SwitchResult {
         val appCtx = context.applicationContext
         val maskedQq = AccountProfilePolicy.maskQqForLog(targetAccount.qqNumber)
-        val humanize = AppSettings.load(appCtx).humanizeLevel
+        val initSettings = AppSettings.load(appCtx)
+        val humanize = initSettings.humanizeLevel
+        val qqMainRelayEnabled = initSettings.qqMainScreenRelay
         var events = com.xiaoti.auto.automation.EventPopup()
         var taps = 0
         val startMs = android.os.SystemClock.elapsedRealtime()
@@ -67,6 +69,10 @@ object AccountSwitcher {
         var sameActionCount = 0
         var loginRetryAllowedAtMs = 0L
         var loginNoticeWaits = 0
+        var lastLoginQqTapAtMs = -1L
+        var mainQqRelayActive = false
+        var relayMissCount = 0
+        val keyguardMgr = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
 
         onStatus("正在切换到账号「${targetAccount.displayName}」（QQ $maskedQq）…")
         RunLog.record(
@@ -83,19 +89,68 @@ object AccountSwitcher {
                 return SwitchResult.Failed(msg, taps)
             }
 
-            val frame = acquireFrameBitmap()
-            if (frame == null) {
-                delay(STEP_POLL_MS)
-                continue
+            val nowLoopMs = android.os.SystemClock.elapsedRealtime()
+            val sinceQqTapMs = if (lastLoginQqTapAtMs > 0L) nowLoopMs - lastLoginQqTapAtMs else -1L
+            val isMainModeNow = VirtualScreenClient.state.value.isMainDisplay
+            var frameOnMainRelay = false
+            var report: AccountSwitchVision.FrameReport? = null
+            var frameId = 0L
+
+            if (qqMainRelayEnabled && !isMainModeNow && (mainQqRelayActive || sinceQqTapMs in 0L..15_000L)) {
+                val fgPkg = VirtualScreenClient.getForegroundPackage()
+                val locked = keyguardMgr?.isKeyguardLocked == true
+                if (AccountSwitchPolicy.shouldProbeMainScreenForQqRelay(
+                        isMainDisplayMode = false,
+                        relayActive = mainQqRelayActive,
+                        elapsedSinceQqTapMs = sinceQqTapMs,
+                        mainForegroundPkg = fgPkg,
+                        keyguardLocked = locked,
+                    )
+                ) {
+                    val mainBmp = acquireMainRelayBitmap()
+                    if (mainBmp != null) {
+                        val mainReport = try {
+                            kotlinx.coroutines.withTimeoutOrNull(remaining()) {
+                                AccountSwitchVision.inspectFrame(mainBmp, readCnUidIfLoggedIn = false, events = null)
+                            } ?: return timedOut()
+                        } finally {
+                            if (!mainBmp.isRecycled) mainBmp.recycle()
+                        }
+                        if (AccountSwitchPolicy.isQqAuthScreen(mainReport.detection.screen)) {
+                            if (!mainQqRelayActive) {
+                                RunLog.record(RunLog.Kind.ACT, text = "🔀 检测到 QQ 授权页弹出在主屏，启动跨屏接力（副屏保持运行）")
+                            }
+                            mainQqRelayActive = true
+                            relayMissCount = 0
+                            frameOnMainRelay = true
+                            report = mainReport
+                        } else if (mainQqRelayActive && ++relayMissCount >= 2) {
+                            mainQqRelayActive = false
+                            RunLog.record(RunLog.Kind.ACT, text = "主屏已离开 QQ 授权页，切回副屏继续识别")
+                        }
+                    }
+                } else if (mainQqRelayActive) {
+                    mainQqRelayActive = false
+                    relayMissCount = 0
+                    RunLog.record(RunLog.Kind.ACT, text = "✅ 主屏 QQ 授权完成，已切回副屏等待游戏进大厅")
+                }
             }
 
-            val (frameId, bmp) = frame
-            val report = try {
-                kotlinx.coroutines.withTimeoutOrNull(remaining()) {
-                    AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
-                } ?: return timedOut()
-            } finally {
-                if (!bmp.isRecycled) bmp.recycle()
+            if (report == null) {
+                val frame = acquireFrameBitmap()
+                if (frame == null) {
+                    delay(STEP_POLL_MS)
+                    continue
+                }
+                frameId = frame.first
+                val bmp = frame.second
+                report = try {
+                    kotlinx.coroutines.withTimeoutOrNull(remaining()) {
+                        AccountSwitchVision.inspectFrame(bmp, readCnUidIfLoggedIn = true, events = events)
+                    } ?: return timedOut()
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
             }
 
             if (isCancelled()) break
@@ -316,7 +371,9 @@ object AccountSwitcher {
                         onStatus(if (sameActionCount == 1) "登录页：点击「QQ登录」…" else "登录页：重试点击「QQ登录」（第 $sameActionCount 次）…")
                         tapHumanized(qqBtnPt, humanize)
                         taps++
-                        loginRetryAllowedAtMs = android.os.SystemClock.elapsedRealtime() + cooldown
+                        val tapEndMs = android.os.SystemClock.elapsedRealtime()
+                        lastLoginQqTapAtMs = tapEndMs
+                        loginRetryAllowedAtMs = tapEndMs + cooldown
                         delay(1200L)
                     } else {
                         delay(STEP_POLL_MS)
@@ -338,8 +395,9 @@ object AccountSwitcher {
                             lastActionKey = actionKey
                             sameActionCount = 1
                         }
-                        onStatus(if (pickedFromList) "QQ 授权页 → 点击「同意」…" else "QQ 授权页 → 点击「切换账号」…")
-                        tapHumanized(targetPt, humanize)
+                        val relayPrefix = if (frameOnMainRelay) "主屏 QQ 接力 → " else "QQ 授权页 → "
+                        onStatus(if (pickedFromList) "${relayPrefix}点击「同意」…" else "${relayPrefix}点击「切换账号」…")
+                        tapHumanized(targetPt, humanize, onMainRelay = frameOnMainRelay)
                         taps++
                         delay(if (pickedFromList) 1800L else 1200L)
                     } else {
@@ -358,9 +416,9 @@ object AccountSwitcher {
                             lastActionKey = key
                             sameActionCount = 1
                         }
-                        onStatus("账号列表命中 QQ $maskedQq → 安全点选…")
-                        RunLog.record(RunLog.Kind.ACT, text = "🎯 账号列表命中 QQ $maskedQq（安全区点击，避开右侧×）")
-                        tapHumanized(hit.tapPoint, humanize)
+                        onStatus(if (frameOnMainRelay) "主屏 QQ 接力：命中 QQ $maskedQq → 安全点选…" else "账号列表命中 QQ $maskedQq → 安全点选…")
+                        RunLog.record(RunLog.Kind.ACT, text = "🎯 ${if (frameOnMainRelay) "主屏接力 " else ""}账号列表命中 QQ $maskedQq（安全区点击，避开右侧×）")
+                        tapHumanized(hit.tapPoint, humanize, onMainRelay = frameOnMainRelay)
                         taps++
                         // A different login can display the very same event poster again.
                         if (!pickedFromList) events = com.xiaoti.auto.automation.EventPopup()
@@ -388,8 +446,8 @@ object AccountSwitcher {
                             lastActionKey = "qq_secondary_agree"
                             sameActionCount = 1
                         }
-                        onStatus("QQ 二次授权页 → 点击「同意」…")
-                        tapHumanized(agreePt, humanize)
+                        onStatus(if (frameOnMainRelay) "主屏 QQ 接力：二次授权 → 点击「同意」…" else "QQ 二次授权页 → 点击「同意」…")
+                        tapHumanized(agreePt, humanize, onMainRelay = frameOnMainRelay)
                         taps++
                         delay(1800L)
                     } else {
@@ -439,7 +497,7 @@ object AccountSwitcher {
     private fun guardRetry(actionKey: String, lastKey: String, count: Int): Boolean =
         !(actionKey == lastKey && count >= MAX_SAME_ACTION_RETRY)
 
-    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel) {
+    private fun tapHumanized(pt: NormPoint, level: AppSettings.HumanizeLevel, onMainRelay: Boolean = false) {
         val radius = when (level) {
             AppSettings.HumanizeLevel.OFF -> 0f
             AppSettings.HumanizeLevel.STANDARD -> 0.005f
@@ -456,7 +514,17 @@ object AccountSwitcher {
         } else {
             pt.nx to pt.ny
         }
-        VirtualScreenClient.tap(hx, hy)
+        if (onMainRelay) {
+            VirtualScreenClient.tapMainScreen(hx, hy)
+        } else {
+            VirtualScreenClient.tap(hx, hy)
+        }
+    }
+
+    private fun acquireMainRelayBitmap(): Bitmap? {
+        val jpeg = VirtualScreenClient.grabMainScreenJpeg(quality = 88, scale = 1.0f) ?: return null
+        if (jpeg.isEmpty()) return null
+        return runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
     }
 
     private fun acquireFrameBitmap(): Pair<Long, Bitmap>? {

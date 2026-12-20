@@ -97,6 +97,14 @@ class XiaotiUserService : IXiaotiService.Stub {
     override fun setPackageAudioMuted(packageName: String?, muted: Boolean): Boolean =
         host.setPackageAudioMuted(packageName.orEmpty(), muted)
 
+    override fun attachMainDisplay(): Int {
+        Log.i(TAG, "收到 attachMainDisplay（主屏直跑模式）")
+        return host.attachMainDisplay()
+    }
+
+    override fun tapMainScreenEx(nx: Float, ny: Float): String =
+        host.tapMainScreenEx(nx, ny)
+
     override fun destroy() {
         Log.i(TAG, "收到 destroy，清理并退出 UserService 进程")
         runCatching { host.destroy() }

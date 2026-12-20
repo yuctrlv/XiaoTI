@@ -629,6 +629,31 @@ object AccountSwitchPolicy {
         }
     }
 
+    /** 是否属于手机 QQ 授权流程三类界面之一（绝不包含普通 QQ 聊天界面） */
+    fun isQqAuthScreen(screen: AccountScreen): Boolean = when (screen) {
+        AccountScreen.QQ_AUTH_CONFIRM,
+        AccountScreen.QQ_ACCOUNT_PICKER,
+        AccountScreen.QQ_SECONDARY_AUTH -> true
+        else -> false
+    }
+
+    /**
+     * 虚拟副屏模式下，判断是否需要探测主屏进行「跨屏 QQ 授权接力」（专治 HyperOS 等把 QQ 授权页强行弹回主屏的 ROM）：
+     * - 仅在虚拟副屏模式、主屏未锁屏、且主屏前台正是手机 QQ 时才允许探测；
+     * - 且仅在刚刚点过副屏「QQ登录」的 15 秒窗口内，或已经进入接力态时触发，绝不打扰日常用 QQ 聊天。
+     */
+    fun shouldProbeMainScreenForQqRelay(
+        isMainDisplayMode: Boolean,
+        relayActive: Boolean,
+        elapsedSinceQqTapMs: Long,
+        mainForegroundPkg: String,
+        keyguardLocked: Boolean,
+    ): Boolean {
+        if (isMainDisplayMode || keyguardLocked) return false
+        if (mainForegroundPkg != "com.tencent.mobileqq") return false
+        return relayActive || elapsedSinceQqTapMs in 0L..15_000L
+    }
+
     /** 同一帧不重复投票。离开大厅或切换账号时丢弃之前的证据。 */
     class UidSamples {
         private var lastFrame: Long? = null

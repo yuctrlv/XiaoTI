@@ -57,6 +57,12 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     private var flagsTier: Int = -1
     private val lastJpeg = mutableMapOf<String, ByteArray>()
     private val grabLock = Any()
+    @Volatile
+    private var mainDisplayMode: Boolean = false
+    @Volatile
+    private var lastMainFrameW: Int = 0
+    @Volatile
+    private var lastMainFrameH: Int = 0
 
     /** 记录本次副屏里拉起过的包名，关闭副屏时一并彻底清理 */
     private val launchedPackages = linkedSetOf<String>()
@@ -123,6 +129,7 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     }
 
     fun liveDisplayId(): Int {
+        if (mainDisplayMode) return Display.DEFAULT_DISPLAY
         if (display == null) return -1
         val manager = runCatching { getDisplayManager() }.getOrNull() ?: return displayId
         val found = runCatching {
@@ -146,12 +153,51 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
 
     /** 旋转后的逻辑宽高（供点击/滑动坐标换算，确保横屏游戏坐标 100% 对准） */
     private fun logicalSize(): Pair<Int, Int> {
+        if (mainDisplayMode) return mainDisplayLogicalSize()
         val rot = getDisplayRotation()
         return if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
             height to width
         } else {
             width to height
         }
+    }
+
+    /** 主屏（Display 0）当前的真实旋转后宽高（优先取最近主屏截图分辨率，兜底 Display.getRealSize） */
+    private fun mainDisplayLogicalSize(): Pair<Int, Int> {
+        val fw = lastMainFrameW
+        val fh = lastMainFrameH
+        if (fw > 0 && fh > 0) return fw to fh
+        val pt = android.graphics.Point()
+        val ok = runCatching {
+            @Suppress("DEPRECATION")
+            getDisplayManager().getDisplay(Display.DEFAULT_DISPLAY)?.getRealSize(pt)
+            pt.x > 0 && pt.y > 0
+        }.getOrDefault(false)
+        return if (ok) pt.x to pt.y else 1080 to 2400
+    }
+
+    /** 切换到主屏直跑模式（直接操作 Display 0，不建虚拟副屏，兼容 Android 8/9 老机及 HyperOS） */
+    fun attachMainDisplay(): Int {
+        destroy()
+        mainDisplayMode = true
+        displayId = Display.DEFAULT_DISPLAY
+        lastMainFrameW = 0
+        lastMainFrameH = 0
+        captureOriginalAutoRotateIfNeeded()
+        val pt = android.graphics.Point()
+        val metrics = android.util.DisplayMetrics()
+        runCatching {
+            val d = getDisplayManager().getDisplay(Display.DEFAULT_DISPLAY)
+            @Suppress("DEPRECATION")
+            d?.getRealSize(pt)
+            @Suppress("DEPRECATION")
+            d?.getRealMetrics(metrics)
+        }
+        this.width = pt.x.takeIf { it > 0 } ?: 1080
+        this.height = pt.y.takeIf { it > 0 } ?: 2400
+        this.density = metrics.densityDpi.takeIf { it > 0 } ?: 420
+        Log.i(TAG, "✅ 已启用主屏直跑模式 | displayId=0 ${width}x$height dpi=$density")
+        return Display.DEFAULT_DISPLAY
     }
 
     @SuppressLint("PrivateApi")
@@ -429,8 +475,13 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         if (realId < 0) return false
         val pkg = component.substringBefore('/').trim()
         if (pkg.isNotBlank()) synchronized(launchedPackages) { launchedPackages.add(pkg) }
-        val ok = runShell("am start --display $realId -n $component", "am start -n")
-        if (ok) {
+        val cmd = if (realId == Display.DEFAULT_DISPLAY) {
+            "am start -n $component"
+        } else {
+            "am start --display $realId -n $component"
+        }
+        val ok = runShell(cmd, "am start -n")
+        if (ok && realId > Display.DEFAULT_DISPLAY) {
             Thread {
                 SystemClock.sleep(900)
                 syncOrientationIfLetterboxed(realId)
@@ -445,13 +496,14 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         val pkg = packageName.trim()
         if (pkg.isNotBlank()) synchronized(launchedPackages) { launchedPackages.add(pkg) }
         val component = resolveLauncherActivity(pkg)
+        val dispArg = if (realId == Display.DEFAULT_DISPLAY) "" else " --display $realId"
         val ok = if (component != null) {
-            runShell("am start --display $realId -n $component", "am start -n") ||
-                runShell("am start --display $realId -p $pkg", "am start -p")
+            runShell("am start$dispArg -n $component", "am start -n") ||
+                runShell("am start$dispArg -p $pkg", "am start -p")
         } else {
-            runShell("am start --display $realId -p $pkg", "am start -p")
+            runShell("am start$dispArg -p $pkg", "am start -p")
         }
-        if (ok) {
+        if (ok && realId > Display.DEFAULT_DISPLAY) {
             Thread {
                 SystemClock.sleep(1000)
                 syncOrientationIfLetterboxed(realId)
@@ -516,11 +568,20 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
     fun tap(targetDisplayId: Int, nx: Float, ny: Float): Boolean =
         tapEx(targetDisplayId, nx, ny).startsWith("OK")
 
+    /** 在不干扰虚拟副屏的前提下，临时向主屏（Display 0）注入一次点击（用于 HyperOS 跨屏 QQ 授权接力） */
+    fun tapMainScreenEx(nx: Float, ny: Float): String {
+        val (lw, lh) = mainDisplayLogicalSize()
+        return tapOnDisplayId(Display.DEFAULT_DISPLAY, lw, lh, nx, ny, label = "主屏接力")
+    }
+
     fun tapEx(targetDisplayId: Int, nx: Float, ny: Float): String {
         val realId = liveDisplayId()
         if (realId < 0) return "FAIL: 找不到副屏（liveDisplayId<0）"
-
         val (lw, lh) = logicalSize()
+        return tapOnDisplayId(realId, lw, lh, nx, ny, label = if (realId == Display.DEFAULT_DISPLAY) "主屏" else "副屏")
+    }
+
+    private fun tapOnDisplayId(realId: Int, lw: Int, lh: Int, nx: Float, ny: Float, label: String): String {
         val x = (nx.coerceIn(0f, 1f) * lw).toInt()
         val y = (ny.coerceIn(0f, 1f) * lh).toInt()
 
@@ -543,12 +604,16 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         }
 
         if (injected) {
-            Log.i(TAG, "✅ 直注点击副屏 ($x, $y) [${lw}x$lh] display=$realId")
+            Log.i(TAG, "✅ 直注点击$label ($x, $y) [${lw}x$lh] display=$realId")
             return "OK x=$x y=$y display=$realId"
         }
 
-        // 兜底：走传统 input -d 命令
-        val cmd = "input -d $realId tap $x $y"
+        // 兜底：走传统 input 命令（Display 0 省略 -d 兼容 Android 8/9 老机）
+        val cmd = if (realId == Display.DEFAULT_DISPLAY) {
+            "input tap $x $y"
+        } else {
+            "input -d $realId tap $x $y"
+        }
         return try {
             val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
             val output = process.inputStream.bufferedReader().readText()
@@ -608,7 +673,12 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
                 return true
             }
         }
-        return runShell("input -d $realId swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} $ms", "滑动")
+        val swipeCmd = if (realId == Display.DEFAULT_DISPLAY) {
+            "input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} $ms"
+        } else {
+            "input -d $realId swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} $ms"
+        }
+        return runShell(swipeCmd, "滑动")
     }
 
     fun back(targetDisplayId: Int): Boolean {
@@ -628,7 +698,8 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
             Log.i(TAG, "✅ 直注返回键 display=$realId uid=$uid")
             return true
         }
-        return runShell("input -d $realId keyevent 4", "返回键")
+        val backCmd = if (realId == Display.DEFAULT_DISPLAY) "input keyevent 4" else "input -d $realId keyevent 4"
+        return runShell(backCmd, "返回键")
     }
 
     // ---------------------------------------------------------------- 兜底远端抓帧（已带自动旋转扶正）
@@ -639,6 +710,9 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         synchronized(grabLock) { grabFrameJpegScaledLocked(quality, scale) }
 
     private fun grabFrameJpegScaledLocked(quality: Int, scale: Float): ByteArray {
+        if (mainDisplayMode) {
+            return grabMainScreenJpeg(quality, scale)
+        }
         val reader = imageReader ?: return ByteArray(0)
         var image: Image? = null
         try {
@@ -734,11 +808,16 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         }
     }
 
-    fun describe(): String = if (display == null || displayId < 0) {
-        "未创建"
-    } else {
-        val (lw, lh) = logicalSize()
-        "displayId=$displayId, ${lw}x$lh (buf ${width}x$height, rot=${getDisplayRotation()}), dpi=$density, flagsTier=$flagsTier"
+    fun describe(): String = when {
+        mainDisplayMode -> {
+            val (lw, lh) = logicalSize()
+            "主屏直跑 (displayId=0, ${lw}x$lh)"
+        }
+        display == null || displayId < 0 -> "未创建"
+        else -> {
+            val (lw, lh) = logicalSize()
+            "displayId=$displayId, ${lw}x$lh (buf ${width}x$height, rot=${getDisplayRotation()}), dpi=$density, flagsTier=$flagsTier"
+        }
     }
 
     fun destroy() {
@@ -749,6 +828,9 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
             lastJpeg.clear()
             display = null
             imageReader = null
+            mainDisplayMode = false
+            lastMainFrameW = 0
+            lastMainFrameH = 0
             displayId = -1
             Log.i(TAG, "虚拟屏已销毁")
         }
@@ -770,41 +852,98 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
         }
     }
 
-    fun grabMainScreenJpeg(quality: Int = 90, scale: Float = 1.0f): ByteArray {
-        val process = try {
-            Runtime.getRuntime().exec(arrayOf("screencap", "-p"))
-        } catch (t: Throwable) {
-            Log.e(TAG, "grabMainScreenJpeg 启动 screencap 失败", t)
-            return ByteArray(0)
+    /**
+     * 极速抓取主屏原始 RGBA 帧并直接抽样缩放到目标尺寸（免去 14MB 大图分配与整图缩放），
+     * 同时记录未缩放的真实物理宽高供点击坐标换算；异常时自动回退 screencap -p。
+     */
+    private fun captureMainScreenBitmap(maxLong: Float = 1600f, scale: Float = 1.0f): Bitmap? {
+        runCatching {
+            val proc = Runtime.getRuntime().exec(arrayOf("screencap"))
+            val raw = proc.inputStream.readBytes()
+            val exit = proc.waitFor()
+            if (exit == 0 && raw.size >= 16) {
+                fun le32(off: Int): Int =
+                    (raw[off].toInt() and 0xFF) or
+                        ((raw[off + 1].toInt() and 0xFF) shl 8) or
+                        ((raw[off + 2].toInt() and 0xFF) shl 16) or
+                        ((raw[off + 3].toInt() and 0xFF) shl 24)
+                val w = le32(0)
+                val h = le32(4)
+                val fmt = le32(8)
+                if (w in 120..8192 && h in 120..8192 && fmt == 1) {
+                    val expectedPixels = w.toLong() * h.toLong() * 4L
+                    val headerSize = raw.size.toLong() - expectedPixels
+                    if (headerSize == 12L || headerSize == 16L) {
+                        lastMainFrameW = w
+                        lastMainFrameH = h
+                        val hdr = headerSize.toInt()
+                        val clampedScale = scale.coerceIn(0.25f, 1.0f)
+                        val longSide = maxOf(w, h).toFloat()
+                        val finalScale = minOf(clampedScale, if (longSide > maxLong) maxLong / longSide else 1f)
+                        if (finalScale >= 0.99f) {
+                            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                            bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(raw, hdr, expectedPixels.toInt()))
+                            return bmp
+                        }
+                        val dstW = (w * finalScale).toInt().coerceAtLeast(1)
+                        val dstH = (h * finalScale).toInt().coerceAtLeast(1)
+                        val pixels = IntArray(dstW * dstH)
+                        val xMap = IntArray(dstW) { dx -> ((dx.toLong() * w) / dstW).toInt().coerceIn(0, w - 1) * 4 }
+                        val rowBytes = w * 4
+                        var dstIdx = 0
+                        for (dy in 0 until dstH) {
+                            val sy = ((dy.toLong() * h) / dstH).toInt().coerceIn(0, h - 1)
+                            val rowOff = hdr + sy * rowBytes
+                            for (dx in 0 until dstW) {
+                                val off = rowOff + xMap[dx]
+                                val r = raw[off].toInt() and 0xFF
+                                val g = raw[off + 1].toInt() and 0xFF
+                                val b = raw[off + 2].toInt() and 0xFF
+                                pixels[dstIdx++] = -0x1000000 or (r shl 16) or (g shl 8) or b
+                            }
+                        }
+                        return Bitmap.createBitmap(pixels, dstW, dstH, Bitmap.Config.ARGB_8888)
+                    }
+                }
+            }
         }
-        var rawBmp: Bitmap? = null
-        var scaledBmp: Bitmap? = null
-        return try {
+        return runCatching {
+            val process = Runtime.getRuntime().exec(arrayOf("screencap", "-p"))
             val pngBytes = process.inputStream.readBytes()
             val exit = process.waitFor()
-            if (exit != 0 || pngBytes.isEmpty()) return ByteArray(0)
+            if (exit != 0 || pngBytes.isEmpty()) return@runCatching null
             val bmp = android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
-                ?: return ByteArray(0)
-            rawBmp = bmp
-            val maxLong = 2048f
+                ?: return@runCatching null
+            lastMainFrameW = bmp.width
+            lastMainFrameH = bmp.height
             val clampedScale = scale.coerceIn(0.25f, 1.0f)
             val longSide = maxOf(bmp.width, bmp.height).toFloat()
             val finalScale = minOf(clampedScale, if (longSide > maxLong) maxLong / longSide else 1f)
-            val target = if (finalScale < 0.99f) {
-                Bitmap.createScaledBitmap(
+            if (finalScale < 0.99f) {
+                val scaled = Bitmap.createScaledBitmap(
                     bmp,
                     (bmp.width * finalScale).toInt().coerceAtLeast(1),
                     (bmp.height * finalScale).toInt().coerceAtLeast(1),
                     true,
-                ).also { scaledBmp = it }
+                )
+                if (scaled !== bmp && !bmp.isRecycled) bmp.recycle()
+                scaled
             } else {
                 bmp
             }
-            var q = quality.coerceIn(55, 95)
+        }.getOrNull()
+    }
+
+    fun grabMainScreenJpeg(quality: Int = 82, scale: Float = 1.0f): ByteArray {
+        var target: Bitmap? = null
+        return try {
+            val bmp = captureMainScreenBitmap(maxLong = 1600f, scale = scale) ?: return ByteArray(0)
+            target = bmp
+            var q = quality.coerceIn(55, 92)
             var outBytes = ByteArray(0)
             while (q >= 55) {
                 val baos = java.io.ByteArrayOutputStream()
-                target.compress(Bitmap.CompressFormat.JPEG, q, baos)
+                bmp.compress(Bitmap.CompressFormat.JPEG, q, baos)
                 outBytes = baos.toByteArray()
                 if (outBytes.size <= 750_000) break
                 q -= 10
@@ -814,12 +953,23 @@ class VirtualDisplayHost(private val contextProvider: () -> Context) {
             Log.e(TAG, "grabMainScreenJpeg 异常", t)
             ByteArray(0)
         } finally {
-            scaledBmp?.let { if (!it.isRecycled) it.recycle() }
-            rawBmp?.let { if (!it.isRecycled) it.recycle() }
+            target?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
     fun getForegroundPackage(): String {
+        // 优先查询 Display 0 顶层任务，确保副屏运行游戏时仍能精准读出主屏前台包名（如 HyperOS 弹出的 com.tencent.mobileqq）
+        val mainTop = queryTasks(Display.DEFAULT_DISPLAY)
+            .firstOrNull()
+            ?.let { packagesOfTask(it).firstOrNull() }
+            .orEmpty()
+        if (mainTop.isNotBlank() &&
+            mainTop != "com.xiaoti.auto" &&
+            !mainTop.contains("launcher", ignoreCase = true) &&
+            !mainTop.contains("systemui", ignoreCase = true)
+        ) {
+            return mainTop
+        }
         return runCatching {
             val p = Runtime.getRuntime().exec(
                 arrayOf("sh", "-c", "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 5"),

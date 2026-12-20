@@ -257,10 +257,11 @@ private fun App(
                 RunLog.record(RunLog.Kind.SYS, text = "补跑取消：副屏服务 5 秒内未连接")
                 return@launch
             }
-            val cfg = VirtualDisplayConfig.load(context)
-            if (!VirtualScreenClient.state.value.let { it.connected && it.displayId >= 0 }) {
-                VirtualScreenClient.createDisplay(cfg.width, cfg.height, cfg.densityDpi)
-                delay(800)
+            val mainMode = AppSettings.load(context).isMainDisplayMode
+            val st = VirtualScreenClient.state.value
+            if (!(st.connected && st.displayId >= 0 && st.isMainDisplay == mainMode)) {
+                VirtualScreenClient.prepareForRun(context)
+                delay(if (mainMode) 350 else 800)
             }
             VirtualScreenClient.launchPackage(target.packageName)
             delay(900)
