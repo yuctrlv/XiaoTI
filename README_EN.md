@@ -1,6 +1,8 @@
 # 🤖 XiaoTi Auto (小替)
 
-[简体中文](README.md) | **English**
+[简体中文](README.md) | **English** | [⬇️ Direct Download Beta APK (`v1.2.0-beta.1`)](https://github.com/yuctrlv/XiaoTI/releases/download/v1.2.0-beta.1/XiaoTi-v1.2.0-beta.1.apk) | [All Releases](https://github.com/yuctrlv/XiaoTI/releases)
+
+> ⚠️ **Pre-release / Beta Notice**: All current releases are **beta test builds** and still have known/unknown rough edges across different Android ROMs (virtual display compatibility, QQ OAuth cross-display routing, background keep-alive, and occasional OCR variations). If you run into any issues or have suggestions, please report them on [GitHub Issues](https://github.com/yuctrlv/XiaoTI/issues) (device model, ROM version, and redacted logs/screenshots help a lot!).
 
 > A local Android automation assistant powered by **Shizuku Hidden Virtual Display + OpenCV Multi-Scale Template Matching + ML Kit Offline OCR** ✨  
 > 🔒 **100% Offline & Local** · Zero network requests · Zero screenshot uploads · Keep using your main screen normally while target apps run silently in the background 🚀
