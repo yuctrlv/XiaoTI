@@ -163,6 +163,44 @@ object AccountProfilePolicy {
             .map { it.first }
     }
 
+    /**
+     * 手动点击「开始轮换」时的三层智能挑号：
+     * 1. 先按用户配置的唤醒策略挑到期账号；
+     * 2. 若策略下暂无全好号（例如「单号全造好」下星空已好 3/4 台），优先只执行「任一台已造好」的账号，直接跳过未到期的账号；
+     * 3. 若全部账号所有台子都未到期，才全部巡检同步一次最新倒计时。
+     */
+    fun selectAccountsForManualRun(
+        accountTimes: List<Pair<AccountProfile, List<Long>>>,
+        now: Long,
+        policy: WakePolicy,
+    ): List<AccountProfile> {
+        val byPolicy = selectDueAccounts(accountTimes, now, policy)
+        if (byPolicy.isNotEmpty()) return byPolicy
+        val anyReady = selectDueAccounts(accountTimes, now, WakePolicy.ANY_STATION_READY)
+        if (anyReady.isNotEmpty()) return anyReady
+        return accountTimes.map { it.first }
+    }
+
+    /**
+     * 对待执行的多号列表做「就近优先」排序：
+     * 若列表包含多个账号，优先把首页当前选中或游戏内已登录的账号排到第 1 位，
+     * 其余账号保持原有顺序，既符合直觉又能少切一次号。
+     */
+    fun prioritizeExecutionOrder(
+        dueAccounts: List<AccountProfile>,
+        vararg preferredAccountIds: String?,
+    ): List<AccountProfile> {
+        if (dueAccounts.size <= 1) return dueAccounts
+        val preferred = preferredAccountIds
+            .asSequence()
+            .mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+            .mapNotNull { id -> dueAccounts.firstOrNull { it.id == id } }
+            .firstOrNull()
+            ?: return dueAccounts
+        if (dueAccounts.first().id == preferred.id) return dueAccounts
+        return listOf(preferred) + dueAccounts.filterNot { it.id == preferred.id }
+    }
+
     fun nextAlarmMs(finishTimes: List<Long>, now: Long): Long =
         finishTimes.filter { it > now }.minOrNull()?.plus(120_000L) ?: 0L
 

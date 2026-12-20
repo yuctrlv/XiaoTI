@@ -29,6 +29,7 @@ object AccountSwitchVision {
         val loading: Boolean = false,
         val blocked: Boolean = false,
         val eventCandidate: Boolean = false,
+        val loginTransientNotice: Boolean = false,
     )
 
     /**
@@ -95,7 +96,12 @@ object AccountSwitchVision {
             AccountScreen.LOGIN_PAGE -> {
                 val cbRect = AccountSwitchPolicy.computeAgreementCheckboxRect(fullBoxes)
                 val checked = cbRect?.let { isAgreementChecked(bitmap, it) }
-                FrameReport(detection = detection, agreementChecked = checked)
+                val transientNotice = AccountSwitchPolicy.isLoginTransientNotice(fullBoxes.map { it.text })
+                FrameReport(
+                    detection = detection,
+                    agreementChecked = checked,
+                    loginTransientNotice = transientNotice,
+                )
             }
 
             AccountScreen.QQ_ACCOUNT_PICKER -> {

@@ -65,6 +65,8 @@ object AccountSwitcher {
         var pickedFromList = false
         var lastActionKey = ""
         var sameActionCount = 0
+        var loginRetryAllowedAtMs = 0L
+        var loginNoticeWaits = 0
 
         onStatus("正在切换到账号「${targetAccount.displayName}」（QQ $maskedQq）…")
         RunLog.record(
@@ -115,6 +117,10 @@ object AccountSwitcher {
             }
             if (page != null) lastPage = page
             if (det.screen != previousScreen) samples = AccountSwitchPolicy.UidSamples()
+            if (det.screen != AccountScreen.LOGIN_PAGE) {
+                loginRetryAllowedAtMs = 0L
+                loginNoticeWaits = 0
+            }
             previousScreen = det.screen
             // 设置页核验后只允许直接返回大厅，不跨过登录、切号等页面复用结果。
             if (returningUid != null && det.screen != AccountScreen.GAME_LOBBY) {
@@ -259,6 +265,28 @@ object AccountSwitcher {
                     // 回到登录页（含 QQ 二次授权异常回弹）时重置选号标记，确保重点「QQ登录」后一定再走「切换账号」
                     pickedFromList = false
 
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    if (report.loginTransientNotice) {
+                        window.observeLoading(true)
+                        if (++loginNoticeWaits > 12) {
+                            return SwitchResult.Failed("登录页持续提示超时或繁忙，请稍后再试", taps)
+                        }
+                        val cooldown = AccountSwitchPolicy.loginQqRetryCooldownMs(sameActionCount, transientNoticeSeen = true)
+                        loginRetryAllowedAtMs = maxOf(loginRetryAllowedAtMs, nowMs + cooldown)
+                        onStatus("检测到登录超时/繁忙提示，冷静等待 ${cooldown / 1000} 秒…")
+                        RunLog.record(RunLog.Kind.ACT, text = "⏳ 登录页检测到超时/繁忙提示，暂停点击冷却 ${cooldown / 1000}s")
+                        delay(STEP_POLL_MS)
+                        continue
+                    }
+
+                    if (nowMs < loginRetryAllowedAtMs) {
+                        window.observeLoading(true)
+                        val waitSec = ((loginRetryAllowedAtMs - nowMs + 999L) / 1000L).coerceAtLeast(1L)
+                        onStatus("等待 QQ 授权响应中（${waitSec}s 后可重试）…")
+                        delay(STEP_POLL_MS)
+                        continue
+                    }
+
                     val isChecked = report.agreementChecked ?: true
                     val checkboxPt = det.target(AccountSwitchPolicy.KEY_AGREEMENT_CHECKBOX)
                     val qqBtnPt = det.target(AccountSwitchPolicy.KEY_QQ_LOGIN)
@@ -283,10 +311,13 @@ object AccountSwitcher {
                             lastActionKey = "login_qq"
                             sameActionCount = 1
                         }
-                        onStatus("登录页：点击「QQ登录」…")
+                        val cooldown = AccountSwitchPolicy.loginQqRetryCooldownMs(sameActionCount, transientNoticeSeen = false)
+                        if (sameActionCount >= 2) window.observeLoading(true)
+                        onStatus(if (sameActionCount == 1) "登录页：点击「QQ登录」…" else "登录页：重试点击「QQ登录」（第 $sameActionCount 次）…")
                         tapHumanized(qqBtnPt, humanize)
                         taps++
-                        delay(1800L)
+                        loginRetryAllowedAtMs = android.os.SystemClock.elapsedRealtime() + cooldown
+                        delay(1200L)
                     } else {
                         delay(STEP_POLL_MS)
                     }

@@ -637,13 +637,25 @@ object AutomationRunner {
             if (multiMode) {
                 val ctx = appContext!!
                 val now = System.currentTimeMillis()
-                // 仅在定时闹钟自动唤醒的多号轮换中按唤醒策略跳过未到期账号；用户手动点首页「开始轮换」则立即执行全部轮换账号。
-                val due = if (rotationMode && respectWakePolicyFlag) {
+                // 定时闹钟严格按唤醒策略跳过未到期号；手动点「开始轮换」采用三层智能挑号：
+                // 有到期号时直接跳过未到期号（如直接跑星空、不浪费时间跑鱼），全未到期时才全扫同步。
+                val due = if (rotationMode) {
                     val accountTimes = multiAccounts.map { account ->
                         val times = AccountStore.loadAccountStations(ctx, account.id).filter { it.enabled }.map { it.finishAtMs }
                         account to times
                     }
-                    AccountProfilePolicy.selectDueAccounts(accountTimes, now, AccountStore.wakePolicy(ctx))
+                    val wakePolicy = AccountStore.wakePolicy(ctx)
+                    val rawDue = if (respectWakePolicyFlag) {
+                        AccountProfilePolicy.selectDueAccounts(accountTimes, now, wakePolicy)
+                    } else {
+                        AccountProfilePolicy.selectAccountsForManualRun(accountTimes, now, wakePolicy)
+                    }
+                    // 多号就近优先：手动启动优先先跑首页当前选中的账号，定时闹钟优先先跑游戏内已登录账号，少切一次号。
+                    if (respectWakePolicyFlag) {
+                        AccountProfilePolicy.prioritizeExecutionOrder(rawDue, multiCfg?.activeAccountId, requestedAccountId)
+                    } else {
+                        AccountProfilePolicy.prioritizeExecutionOrder(rawDue, requestedAccountId, multiCfg?.activeAccountId)
+                    }
                 } else {
                     multiAccounts
                 }
@@ -988,7 +1000,7 @@ object AutomationRunner {
         var failedTaps = 0
         var blankTicks = 0
         var missingTicks = 0
-        val eventPopup = EventPopup()
+        val popups = StagePopups()
         val window = RecognitionWindow()
         var lastFrameTaps = 0
         var lastScreenText = emptyList<String>()
@@ -1339,61 +1351,21 @@ object AutomationRunner {
                     "检测到账号限制，请手动检查游戏提示", taps)
                 continue
             }
-            if (interruptRules.isNotEmpty()) {
-                val intrHit = snap.hits.firstOrNull { h -> interruptRules.any { it.id == h.rule.id } }
-                if (intrHit != null) {
-                    val intrRule = intrHit.rule
-                    showAction("处理" + intrRule.displayName.removePrefix("全局拦截："))
-                    // 手动和定时任务遇到阻断提示都暂停，保留现场。
-                    if (intrRule.act == RuleAct.NOTIFY || intrRule.id == "rule_intr_observation") {
-                        val msg = intrRule.notifyText.ifBlank { "全局拦截命中「${intrRule.displayName}」，需要处理" }
-                        RunLog.record(
-                            RunLog.Kind.TASK,
-                            taskId = task.id,
-                            ruleId = intrRule.id,
-                            score = intrHit.score,
-                            text = "🛑 全局阻断拦截「${intrRule.displayName}」：$msg",
-                        )
-                        pauseAndAwaitUser(task, intrRule, index, steps.size, PauseReason.NOTIFY_WAIT,
-                            "全局拦截「${intrRule.displayName}」：$msg", taps)
-                        delay(300)
-                        continue
-                    }
-
-                    val nowMs = System.currentTimeMillis()
-                    val hist = interruptHits.getOrPut(intrRule.id) { mutableListOf() }
-                    hist.add(nowMs)
-                    if (RunnerPolicy.shouldTriggerLoopGuard(hist, nowMs, 60_000L, 5)) {
-                        pauseAndAwaitUser(
-                            task = task,
-                            step = intrRule,
-                            index = index,
-                            total = steps.size,
-                            reason = PauseReason.LOOP_GUARD,
-                            detail = "「${intrRule.displayName}」60 秒内重复触发 5 次，疑似死循环已暂停",
-                            taps = taps,
-                        )
-                        continue
-                    }
-                    RunLog.record(
-                        RunLog.Kind.ACT,
-                        taskId = task.id,
-                        ruleId = intrRule.id,
-                        score = intrHit.score,
-                        text = "🛡️ 全局拦截命中：${intrRule.displayName}",
-                    )
-                    val ok = actOn(intrHit, jpeg)
-                    if (ok && intrRule.isTapAction) {
-                        taps++
-                        if (intrRule.chain.isNotEmpty()) {
-                            val chainTaps = executeChain(profile, task, intrRule, index, steps.size, taps)
-                            if (chainTaps > 0) taps += chainTaps
-                        }
-                    }
-                    // 消解弹窗后重置当前主步骤等待计时，避免弹窗耗时误触主步骤超时
-                    delay(650)
-                    continue
-                }
+            val intrDelta = handleGlobalInterrupt(
+                profile = profile,
+                task = task,
+                steps = steps,
+                index = index,
+                interruptRules = interruptRules,
+                interruptHits = interruptHits,
+                snap = snap,
+                jpeg = jpeg,
+                taps = taps,
+                showAction = ::showAction,
+            )
+            if (intrDelta >= 0) {
+                taps += intrDelta
+                continue
             }
 
             // 点击生产后只允许确认这一台，不能前瞻跳步、重试生产或触发其他页面的点击。
@@ -1408,26 +1380,37 @@ object AutomationRunner {
                 continue
             }
 
-            // Never compete with an existing action, blocker, or a manufacturing step.
-            val popupTarget = if (snap.hits.isEmpty() && eventPopup.eligible(step.id, snap.text)) {
-                val image = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
-                image?.let { frame ->
-                    try {
-                        eventPopup.locateIn(frame)?.let { it to (frame.width to frame.height) }
-                    } finally {
-                        frame.recycle()
-                    }
+            // 统一处理交易行「价格变动提醒」与通用活动弹窗
+            val popupRes = handleStagePopup(
+                task = task,
+                step = step,
+                steps = steps,
+                index = index,
+                snap = snap,
+                jpeg = jpeg,
+                popups = popups,
+                taps = taps,
+                canTap = isActive && !pausedFlag,
+                showAction = ::showAction,
+            )
+            if (popupRes != POPUP_NONE) {
+                if (popupRes == POPUP_SKIP_STAGE) {
+                    taps++
+                    return taps
                 }
-            } else null
-            if (eventPopup.confirm(popupTarget?.first, snap.text) && popupTarget != null &&
-                isActive && !pausedFlag) {
-                showAction("关闭活动弹窗")
-                val (point, size) = popupTarget
-                val closed = VirtualScreenClient.tap(point.x.toFloat() / size.first, point.y.toFloat() / size.second)
-                if (closed) taps++
-                RunLog.record(RunLog.Kind.ACT, taskId = task.id, ruleId = step.id,
-                    text = "活动弹窗双帧确认，点击关闭键 (${point.x}, ${point.y})，已发送=$closed")
-                delay(850)
+                if (popupRes != POPUP_PRICE_PAUSED) {
+                    if (popupRes >= 0) {
+                        for (k in popupRes..index) doneRules.remove(steps[k].id)
+                        index = popupRes
+                        acted = false
+                        attempts = 0
+                        failedTaps = 0
+                        blankTicks = 0
+                        missingTicks = 0
+                        window.reset()
+                    }
+                    taps++
+                }
                 continue
             }
 
@@ -2413,7 +2396,9 @@ object AutomationRunner {
             val back = step.chain.singleOrNull { it.id == "ch_back_$station" } ?: return null
             if (window.elapsed(now) < back.waitMs || back.fixedNx < 0f || back.fixedNy < 0f) return null
             val page = StationPage.read(snap.lines)
-            if (page.hasList && check.takeBackAction(page.station, overview)) {
+            val craftingVisible = RunnerPolicy.extractAlreadyCraftingSeconds(snap.text) > 0L
+            val visibleStation = page.station ?: if (craftingVisible) station else null
+            if ((page.hasList || craftingVisible) && check.takeBackAction(visibleStation, overview)) {
                 val sent = VirtualScreenClient.tap(back.fixedNx, back.fixedNy)
                 RunLog.record(RunLog.Kind.ACT, ruleId = step.id, text = "生产后返回总览，已发送=$sent")
             }
@@ -2961,6 +2946,173 @@ object AutomationRunner {
         !StationPage.read(lines).hasList && (com.xiaoti.auto.rules.Similarity.find("升级制造", lines, 0.65f) != null ||
             (com.xiaoti.auto.rules.Similarity.find("技术中心", lines, 0.65f) != null &&
                 com.xiaoti.auto.rules.Similarity.find("防具台", lines, 0.65f) != null))
+
+    private class StagePopups {
+        val event = EventPopup()
+        var priceRetries = 0
+    }
+
+    private val POPUP_NONE = -10
+    private val POPUP_SKIP_STAGE = -4
+    private val POPUP_EVENT_CLOSED = -3
+    private val POPUP_PRICE_PAUSED = -2
+    private val POPUP_PRICE_CLOSED = -1
+
+    /** 处理命中的全局拦截规则；返回 >= 0 表示已处理（值为新增点击数），返回 -1 表示未命中 */
+    private suspend fun CoroutineScope.handleGlobalInterrupt(
+        profile: AppProfile,
+        task: Task,
+        steps: List<ScreenRule>,
+        index: Int,
+        interruptRules: List<ScreenRule>,
+        interruptHits: MutableMap<String, MutableList<Long>>,
+        snap: Analyzer.Snapshot,
+        jpeg: ByteArray,
+        taps: Int,
+        showAction: (String) -> Unit,
+    ): Int {
+        if (interruptRules.isEmpty()) return -1
+        val intrHit = snap.hits.firstOrNull { h -> interruptRules.any { it.id == h.rule.id } } ?: return -1
+        val intrRule = intrHit.rule
+        showAction("处理" + intrRule.displayName.removePrefix("全局拦截："))
+        if (intrRule.act == RuleAct.NOTIFY || intrRule.id == "rule_intr_observation") {
+            val msg = intrRule.notifyText.ifBlank { "全局拦截命中「${intrRule.displayName}」，需要处理" }
+            RunLog.record(
+                RunLog.Kind.TASK,
+                taskId = task.id,
+                ruleId = intrRule.id,
+                score = intrHit.score,
+                text = "🛑 全局阻断拦截「${intrRule.displayName}」：$msg",
+            )
+            pauseAndAwaitUser(
+                task, intrRule, index, steps.size, PauseReason.NOTIFY_WAIT,
+                "全局拦截「${intrRule.displayName}」：$msg", taps,
+            )
+            delay(300)
+            return 0
+        }
+        val nowMs = System.currentTimeMillis()
+        val hist = interruptHits.getOrPut(intrRule.id) { mutableListOf() }
+        hist.add(nowMs)
+        if (RunnerPolicy.shouldTriggerLoopGuard(hist, nowMs, 60_000L, 5)) {
+            pauseAndAwaitUser(
+                task = task,
+                step = intrRule,
+                index = index,
+                total = steps.size,
+                reason = PauseReason.LOOP_GUARD,
+                detail = "「${intrRule.displayName}」60 秒内重复触发 5 次，疑似死循环已暂停",
+                taps = taps,
+            )
+            return 0
+        }
+        RunLog.record(
+            RunLog.Kind.ACT,
+            taskId = task.id,
+            ruleId = intrRule.id,
+            score = intrHit.score,
+            text = "🛡️ 全局拦截命中：${intrRule.displayName}",
+        )
+        var addedTaps = 0
+        val ok = actOn(intrHit, jpeg)
+        if (ok && intrRule.isTapAction) {
+            addedTaps++
+            if (intrRule.chain.isNotEmpty()) {
+                val chainTaps = executeChain(profile, task, intrRule, index, steps.size, taps + addedTaps)
+                if (chainTaps > 0) addedTaps += chainTaps
+            }
+        }
+        delay(650)
+        return addedTaps
+    }
+
+    /** 统一处理「价格变动提醒」与通用活动弹窗：优先拦价格变动（防材料名误触「生产」），再判活动弹窗 */
+    private suspend fun handleStagePopup(
+        task: Task,
+        step: ScreenRule,
+        steps: List<ScreenRule>,
+        index: Int,
+        snap: Analyzer.Snapshot,
+        jpeg: ByteArray,
+        popups: StagePopups,
+        taps: Int,
+        canTap: Boolean,
+        showAction: (String) -> Unit,
+    ): Int {
+        // 兜底：若因总览倒计时漏读而进入「已在制造中」的单台页面（含「中止」+「剩余时间」），立刻记下倒计时返回并跳过本台
+        if (step.bindStation.isNotBlank() && !isBlacksiteOverview(snap.lines)) {
+            val craftingSec = RunnerPolicy.extractAlreadyCraftingSeconds(snap.text)
+            if (craftingSec > 0L) {
+                saveObservedTime(step.bindStation, craftingSec)
+                val stationName = StationPage.names[step.bindStation] ?: step.bindStation
+                showAction("${stationName}正在制造中，返回总览跳过")
+                VirtualScreenClient.tap(0.05f, 0.08f)
+                RunLog.record(
+                    RunLog.Kind.TASK,
+                    taskId = task.id,
+                    ruleId = step.id,
+                    text = "⏭️ 详情页检测到「$stationName」已在制造中（剩 ${craftingSec / 3600}h${(craftingSec % 3600) / 60}m），已记下倒计时并返回跳过",
+                )
+                delay(700)
+                return POPUP_SKIP_STAGE
+            }
+        }
+
+        if (RunnerPolicy.isPriceChangeDialog(snap.text)) {
+            val nextCount = ++popups.priceRetries
+            if (nextCount > 2) {
+                popups.priceRetries = 0
+                val msg = "材料价格连续变动超过 2 次，已暂停等待确认（保护哈夫币）"
+                RunLog.record(RunLog.Kind.TASK, taskId = task.id, ruleId = step.id, text = "⚠ $msg")
+                pauseAndAwaitUser(task, step, index, steps.size, PauseReason.TAP_FAILED, msg, taps)
+                delay(TICK_MS)
+                return POPUP_PRICE_PAUSED
+            }
+            val closeLine = snap.lines.firstOrNull { ln ->
+                ln.nx in 0.80f..0.92f && ln.ny in 0.08f..0.18f &&
+                    ln.text.trim().uppercase() in setOf("X", "×", "✕", "✖")
+            }
+            val closeX = closeLine?.nx ?: 0.86f
+            val closeY = closeLine?.ny ?: 0.12f
+            showAction("关闭「价格变动提醒」并重新补齐（第 $nextCount/2 次）")
+            VirtualScreenClient.tap(closeX, closeY)
+            RunLog.record(
+                RunLog.Kind.ACT,
+                taskId = task.id,
+                ruleId = step.id,
+                text = "🏷️ 检测到「价格变动提醒」，点右上角 × (${"%.2f".format(closeX)}, ${"%.2f".format(closeY)}) 关闭后按最新价重买剩余材料（第 $nextCount/2 次）",
+            )
+            val buyIdx = steps.indexOfFirst { it.id.startsWith("rule_buy_") || it.displayName.contains("一键补齐") }
+            delay(800)
+            return if (buyIdx in 0..index) buyIdx else POPUP_PRICE_CLOSED
+        }
+
+        // Never compete with an existing action, blocker, or a manufacturing step.
+        val popupTarget = if (snap.hits.isEmpty() && popups.event.eligible(step.id, snap.text)) {
+            val image = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            image?.let { frame ->
+                try {
+                    popups.event.locateIn(frame)?.let { it to (frame.width to frame.height) }
+                } finally {
+                    frame.recycle()
+                }
+            }
+        } else null
+        if (popups.event.confirm(popupTarget?.first, snap.text) && popupTarget != null && canTap) {
+            showAction("关闭活动弹窗")
+            val (point, size) = popupTarget
+            val closed = VirtualScreenClient.tap(point.x.toFloat() / size.first, point.y.toFloat() / size.second)
+            RunLog.record(
+                RunLog.Kind.ACT,
+                taskId = task.id,
+                ruleId = step.id,
+                text = "活动弹窗双帧确认，点击关闭键 (${point.x}, ${point.y})，已发送=$closed",
+            )
+            delay(850)
+            return POPUP_EVENT_CLOSED
+        }
+        return POPUP_NONE
+    }
 
     /**
      * 人工接管恢复或中途偏离后的自动回巢导航（参考 MAA 状态路由思路）：

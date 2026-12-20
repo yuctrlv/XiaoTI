@@ -31,6 +31,8 @@ public final class ProductionCheckTest {
         check(check.observe("workbench", "05:57:30", 10100) == null);
         check(check.observe("workbench", "05:57:31", 11100) == null);
         check(check.observe("workbench", "05：57：30", 11900) == 21450L);
+        check(check.observe("workbench", "05:57-29", 12900) == 21449L);
+        check(check.observe("workbench", "055728", 13900) == 21448L);
         System.out.println("ProductionCheckTest passed " + cases);
     }
 }

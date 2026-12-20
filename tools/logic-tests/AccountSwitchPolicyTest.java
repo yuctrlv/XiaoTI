@@ -412,6 +412,46 @@ public class AccountSwitchPolicyTest {
                 && stationListDet.target(AccountSwitchPolicy.KEY_BACK_TO_LOBBY) != null
                 && "制造列表".equals(stationListDet.getDetail()));
 
+        // ── 11. 手动点击「开始轮换」三层智能挑号：单号全造好下若有号已好部分台，直接跳过未到期号 ──
+        List<kotlin.Pair<AccountProfile, List<Long>>> manualPairs = Arrays.asList(
+            new kotlin.Pair<>(oldAcc, Arrays.asList(now + 10_000_000L, now + 20_000_000L)),
+            new kotlin.Pair<>(enabledLater, Arrays.asList(now - 5_000L, now + 15_000_000L))
+        );
+        List<AccountProfile> manualPick = M.selectAccountsForManualRun(
+            manualPairs, now, com.xiaoti.auto.account.WakePolicy.PER_ACCOUNT_ALL_READY
+        );
+        check("manual rotation skips fully-busy account and directly runs account with any ready station",
+            manualPick.size() == 1 && manualPick.get(0).equals(enabledLater));
+
+        // ── 12. 多号轮换「就近优先」排序（优先先跑首页选中或游戏内已登录账号，少切一次号）──
+        List<AccountProfile> twoDue = Arrays.asList(oldAcc, enabledLater);
+        check("prioritizeExecutionOrder puts viewed/active second account first",
+            M.prioritizeExecutionOrder(twoDue, enabledLater.getId(), oldAcc.getId())
+                .equals(Arrays.asList(enabledLater, oldAcc)));
+        check("prioritizeExecutionOrder falls back to secondary preference when primary is not in due list",
+            M.prioritizeExecutionOrder(twoDue, disabledEarlier.getId(), enabledLater.getId())
+                .equals(Arrays.asList(enabledLater, oldAcc)));
+        check("prioritizeExecutionOrder keeps original order when no preference matches",
+            M.prioritizeExecutionOrder(twoDue, "", "unknown_id")
+                .equals(twoDue));
+
+        // ── 13. 登录页「登录超时 / 操作频繁 / 正在登录」瞬态提示检测与阶梯退避 ──
+        check("detects login timeout toast on login page",
+            P.isLoginTransientNotice(Arrays.asList("微信登录", "QQ登录", "登录超时，请稍后再试")));
+        check("detects rate-limit and in-progress login toasts",
+            P.isLoginTransientNotice(Arrays.asList("操作过于频繁"))
+                && P.isLoginTransientNotice(Arrays.asList("正在登录中...")));
+        check("normal login page text never false-triggers transient notice",
+            !P.isLoginTransientNotice(Arrays.asList(
+                "微信登录", "QQ登录", "已详细阅读并同意腾讯游戏许可及服务协议和隐私保护指引", "注销账号", "联系客服"
+            )));
+        check("login QQ retry cooldown uses 5s on transient notice and 4s->6s->8s backoff otherwise",
+            P.loginQqRetryCooldownMs(1, true) == 5_000L
+                && P.loginQqRetryCooldownMs(1, false) == 4_000L
+                && P.loginQqRetryCooldownMs(2, false) == 6_000L
+                && P.loginQqRetryCooldownMs(3, false) == 8_000L
+                && P.loginQqRetryCooldownMs(5, false) == 8_000L);
+
         System.out.println("\nALL " + passed + " ACCOUNT SWITCH POLICY TESTS PASSED.");
     }
 }

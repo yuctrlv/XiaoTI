@@ -260,6 +260,11 @@ public class RunnerPolicyTest {
         check("parseCountdownSeconds recovers missing colon like 07:2027 and 0720:27 instead of truncating to MM:SS",
             P.parseCountdownSeconds("07:2027") == (7L * 3600L + 20L * 60L + 27L)
                 && P.parseCountdownSeconds("0720:27") == (7L * 3600L + 20L * 60L + 27L));
+        check("parseCountdownSeconds recovers both-colons-dropped 6-digit HHMMSS and dash-as-colon",
+            P.parseCountdownSeconds(")112226 立な0") == (11L * 3600L + 22L * 60L + 26L)
+                && P.parseCountdownSeconds("002921") == (29L * 60L + 21L)
+                && P.parseCountdownSeconds(")06:39-54") == (6L * 3600L + 39L * 60L + 54L)
+                && P.parseCountdownSeconds("CN UID:123456789012345678901") == -1L);
 
         // ── 14. Scroll bottom detection with OCR overlap guard ──
         float diffPageOverlap = P.ocrLineOverlapRatio(
@@ -304,6 +309,16 @@ public class RunnerPolicyTest {
             swipeDown[0] >= 0.185f && swipeDown[0] <= 0.275f
                 && swipeDown[1] <= 0.44f && swipeDown[1] > swipeDown[2]
                 && swipeDown[2] >= 0.175f);
+
+        // ── 17. Market price-change modal detection across all 4 stations ──
+        check("isPriceChangeDialog catches trade price change modal and ignores normal craft pages",
+            P.isPriceChangeDialog("A价格变动提醒 / 低级燃料*3 / 初级子弹生产零件 / 部分数量的物品价格有变动,请确认是否购买")
+                && P.isPriceChangeDialog("价格变动 / 来自:交易行 / 41,736")
+                && !P.isPriceChangeDialog("<工作台 / 价格 / 品质 / 全部类型 / 7.62x51mm M62 / 生产"));
+        check("extractAlreadyCraftingSeconds detects crafting station detail page and ignores idle page",
+            P.extractAlreadyCraftingSeconds("<世药台 / OE2战斗兴奋剂 / &利余时间:11:22:18 / 中止") == (11L * 3600L + 22L * 60L + 18L)
+                && P.extractAlreadyCraftingSeconds("<世药台 / OE2战斗兴奋剂 / &剩余时间: 1122:15 / 中止") == (11L * 3600L + 22L * 60L + 15L)
+                && P.extractAlreadyCraftingSeconds("<世药台 / OE2战斗兴奋剂 / 08:00:00 / 生产") == -1L);
 
         System.out.println("ALL " + passed + " JVM LOGIC TESTS PASSED!");
     }

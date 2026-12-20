@@ -19,18 +19,25 @@ class ProductionCheck(val station: String) {
 
     fun observe(card: String, raw: String, now: Long): Long? {
         if (card != station) return null
-        val text = raw.replace('：', ':')
+        val text = raw.replace('：', ':').replace(Regex("""(\d)[-–—](\d)"""), "$1:$2")
         val times = clock.findAll(text).map { it.value }.toList()
         val time = times.singleOrNull() ?: return null
-        // OCR 偶尔漏掉一个冒号，按完整时分秒还原。拒绝退化为半截 MM:SS。
+        // OCR 偶尔漏掉一个或两个冒号（如 05:5732 / 055732），按完整时分秒还原。拒绝退化为半截 MM:SS。
         val parts = time.split(':', '.')
         val (hour, min, sec) = when {
             parts.size == 3 -> parts
+            parts.size == 1 -> {
+                val six = parts[0].takeLast(6)
+                listOf(six.substring(0, 2), six.substring(2, 4), six.substring(4, 6))
+            }
             parts[1].length == 4 -> listOf(parts[0], parts[1].take(2), parts[1].takeLast(2))
             else -> listOf(parts[0].dropLast(2), parts[0].takeLast(2), parts[1])
         }
-        if (min.toInt() >= 60 || sec.toInt() >= 60) return null
-        val seconds = hour.takeLast(2).toLong() * 3600 + min.toLong() * 60 + sec.toLong()
+        val hVal = hour.takeLast(2).toIntOrNull() ?: return null
+        val mVal = min.toIntOrNull() ?: return null
+        val sVal = sec.toIntOrNull() ?: return null
+        if (hVal >= 24 || mVal >= 60 || sVal >= 60) return null
+        val seconds = hVal.toLong() * 3600 + mVal.toLong() * 60 + sVal.toLong()
         if (seconds <= 0L || seconds == previousSeconds) return null
         val elapsed = now - previousAt
         val drop = previousSeconds - seconds
@@ -40,6 +47,6 @@ class ProductionCheck(val station: String) {
     }
 
     private companion object {
-        val clock = Regex("""(?<!\d)(?:\d{1,3}[:.]\d{2}[:.]\d{2}|\d{1,3}:\d{4}|\d{4,5}:\d{2})(?!\d)""")
+        val clock = Regex("""(?<!\d)(?:\d{1,3}[:.]\d{2}[:.]\d{2}|\d{1,3}[:.]\d{4}|\d{4,5}[:.]\d{2}|\d{6,7})(?!\d)""")
     }
 }

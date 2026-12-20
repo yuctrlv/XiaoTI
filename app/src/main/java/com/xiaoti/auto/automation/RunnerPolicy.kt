@@ -540,7 +540,9 @@ object RunnerPolicy {
      */
     fun parseCountdownSeconds(rawText: String): Long {
         if (rawText.isBlank()) return -1L
-        val cleaned = rawText.trim().replace('：', ':')
+        val cleaned = rawText.trim()
+            .replace('：', ':')
+            .replace(Regex("""(\d)[-–—](\d)"""), "$1:$2")
         // 1. HH:MM:SS 或 H:MM:SS（若小闹钟图标被 OCR 误认成首位数字如 "411:46:33"/"904:24:40"，取后两位还原真实小时）
         Regex("""(\d{1,3})[:.](\d{1,2})[:.](\d{1,2})""").find(cleaned)?.let { m ->
             var h = m.groupValues[1].toLongOrNull() ?: 0L
@@ -569,6 +571,18 @@ object RunnerPolicy {
             val min = m.groupValues[2].toLongOrNull() ?: 0L
             val sec = m.groupValues[3].toLongOrNull() ?: 0L
             if (min < 60 && sec < 60) {
+                val total = h * 3600L + min * 60L + sec
+                if (total > 0L) return total
+            }
+        }
+        // 1.6 容错：OCR 把两个冒号全都吞掉（如真机实测 ")112226" / "002921" / "4112226"），
+        // 严格限定 6~7 位独立数字且时∈[0..23]、分秒∈[0..59]，绝不误认 20 位 UID 或普通大数字。
+        Regex("""(?<!\d)(\d{6,7})(?!\d)""").find(cleaned)?.let { m ->
+            val six = m.groupValues[1].takeLast(6)
+            val h = six.substring(0, 2).toLongOrNull() ?: -1L
+            val min = six.substring(2, 4).toLongOrNull() ?: -1L
+            val sec = six.substring(4, 6).toLongOrNull() ?: -1L
+            if (h in 0L..23L && min in 0L..59L && sec in 0L..59L) {
                 val total = h * 3600L + min * 60L + sec
                 if (total > 0L) return total
             }
@@ -730,5 +744,31 @@ object RunnerPolicy {
         } else {
             floatArrayOf(swipeX, topY, bottomY)
         }
+    }
+
+    /**
+     * 检测「一键补齐」后可能弹出的交易行「价格变动提醒」弹窗（全部 4 个制造台通用）。
+     * 用于提前拦截并关闭重买，防止弹窗里的材料名（如「初级子弹生产零件」）误触「生产」规则。
+     */
+    fun isPriceChangeDialog(ocrText: String): Boolean {
+        if (ocrText.isBlank()) return false
+        val norm = ocrText.replace(Regex("\\s+"), "")
+        return norm.contains("价格变动提醒") ||
+            norm.contains("物品价格有变动") ||
+            (norm.contains("价格变动") && (norm.contains("来自:交易行") || norm.contains("来自：交易行")))
+    }
+
+    /**
+     * 检测是否已进入「正在制造中」的单台详情页（同时出现「中止」与「剩余时间/利余时间」倒计时）。
+     * 命中返回剩余秒数（> 0），未命中返回 -1L，用于总览漏读倒计时后的兜底跳过返回。
+     */
+    fun extractAlreadyCraftingSeconds(ocrText: String): Long {
+        if (ocrText.isBlank()) return -1L
+        val norm = ocrText.replace(Regex("\\s+"), "")
+        if (!norm.contains("中止")) return -1L
+        val idx = norm.indexOf("剩余时间").takeIf { it >= 0 }
+            ?: norm.indexOf("利余时间").takeIf { it >= 0 }
+            ?: return -1L
+        return parseCountdownSeconds(norm.substring(idx).take(24))
     }
 }

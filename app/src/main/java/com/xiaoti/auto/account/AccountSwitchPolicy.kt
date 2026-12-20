@@ -594,6 +594,41 @@ object AccountSwitchPolicy {
         else -> SettingsDecision.SWITCH
     }
 
+    private val LOGIN_TRANSIENT_HINTS = listOf(
+        "登录超时", "登陆超时", "授权超时", "连接超时", "网络超时", "请求超时",
+        "操作频繁", "操作过于频繁", "请求频繁", "点击过于频繁",
+        "请稍后再试", "请稍候再试", "请稍后重试", "请稍候重试",
+        "登录失败", "登陆失败", "授权失败",
+        "正在登录", "正在登陆", "登录中", "登陆中", "授权中",
+    )
+
+    /**
+     * 判断登录页是否出现一闪而过的「登录超时 / 操作频繁 / 正在登录」等瞬态提示条。
+     * 命中时应暂停点击「QQ登录」并冷静冷却，避免连续猛点触发更严的防刷/超时死循环。
+     */
+    fun isLoginTransientNotice(lines: List<String>): Boolean {
+        if (lines.isEmpty()) return false
+        return lines.any { raw ->
+            val norm = normalize(raw)
+            norm.isNotEmpty() && LOGIN_TRANSIENT_HINTS.any { hint -> norm.contains(hint) }
+        }
+    }
+
+    /**
+     * 点击「QQ登录」后的智能阶梯退避时长（毫秒）：
+     * - 刚看到超时/频繁提示：统一冷静等待 5 秒；
+     * - 否则按点击次数逐步拉长（第 1 次 4s → 第 2 次 6s → 第 3 次及以后 8s），
+     *   等待期间仍持续轮询画面，一旦 QQ 授权窗弹出立即放行，不拖慢正常流程。
+     */
+    fun loginQqRetryCooldownMs(attemptAfterTap: Int, transientNoticeSeen: Boolean): Long {
+        if (transientNoticeSeen) return 5_000L
+        return when {
+            attemptAfterTap <= 1 -> 4_000L
+            attemptAfterTap == 2 -> 6_000L
+            else -> 8_000L
+        }
+    }
+
     /** 同一帧不重复投票。离开大厅或切换账号时丢弃之前的证据。 */
     class UidSamples {
         private var lastFrame: Long? = null
